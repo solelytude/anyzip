@@ -6,7 +6,7 @@ import shutil
 import uuid
 from pathlib import Path
 
-from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, Update
+from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, Update, BotCommand, MenuButtonCommands
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
@@ -116,13 +116,33 @@ def esc(s):
 
 async def show_batch(b):
     total = sum(x["size"] for x in b["files"])
-    await edit(b["msg"], f"<b>{len(b['files'])} Files | {total / MIB:.2f} MB</b>\nChoose an archive format:", batch_menu(b["token"]))
+    color = "🔴" if total > MAX_INPUT else "🟢"
+    remaining = max(0, MAX_INPUT - total)
+    rows = [[("ZIP", f"fmt:{b['token']}:zip"), ("7Z", f"fmt:{b['token']}:7z"), ("UNK", f"fmt:{b['token']}:unk")]]
+    rows += [[(f"✖ {x['name'][:35]}", f"remove:{b['token']}:{x['mid']}")] for x in b["files"]]
+    rows += [[("❌ Cancel", f"stop:{b['token']}")]]
+    await edit(b["msg"], f"{color}{len(b['files'])} Files: <b>{total / MIB:.2f} MB</b>\n🟡Remaining: <b>{remaining / MIB:.2f} MB</b>", kb(rows))
+
+async def show_name(b):
+    default = (Path(b["files"][0]["name"]).stem or "archive") + "." + b["format"]
+    selected = f"\nSelected: <b>{esc(b['name'])}</b>" if b.get("name") else ""
+    await edit(b["msg"], f"📝 Send the archive name, or use <u><b>{esc(default)}</b></u>" + selected,
+               kb([[("❌ Cancel", f"stop:{b['token']}"), ("◀️ Back", f"back:{b['token']}"), ("▶️ Next", f"next:{b['token']}")]]))
+
+async def show_password(b):
+    selected = "\nPassword entered." if b.get("password") else ""
+    await edit(b["msg"], "🔒 Send a password, or <b>compress</b> without password." + selected,
+               kb([[("❌ Cancel", f"stop:{b['token']}"), ("◀️ Back", f"back:{b['token']}"), ("📦 Compress", f"pass:{b['token']}:go")]]))
 
 async def start(update, ctx):
     if allowed(update):
-        await update.effective_message.reply_text("AnyZip Menu", reply_markup=menu())
+        await update.effective_message.reply_text("Send files to create an archive. /options for settings.")
     else:
         await update.effective_message.reply_text("Access denied.")
+
+async def monthly_cmd(update, ctx):
+    if allowed(update):
+        await update.effective_message.reply_text(monthly_report())
 
 async def options_cmd(update, ctx):
     if allowed(update):
@@ -138,7 +158,7 @@ async def cancel_cmd(update, ctx):
     k = key(update)
     b = batches.pop(k, None)
     if b:
-        await edit(b["msg"], "Cancelled.")
+        await edit(b["msg"], "<u>✖️ Cancelled</u>")
     t = tasks.get(k)
     if t:
         t.cancel()
@@ -154,23 +174,17 @@ async def receive(update, ctx):
         await msg.reply_text("A job is running. Use /cancel to stop it.")
         return
     b = batches.get(k)
-    if b and b["stage"] == "password":
-        if msg.text:
+    if b and b["stage"] in ("password", "name") and msg.text:
+        if b["stage"] == "password":
             b["password"] = msg.text
             try:
                 await msg.delete()
             except TelegramError:
                 pass
-            await edit(b["msg"], "Password entered. Press OK to confirm or Skip for no password.",
-                       kb([[("Skip", f"pass:{b['token']}:skip"), ("OK", f"pass:{b['token']}:ok")],
-                           [("❌ Cancel", f"stop:{b['token']}")]]))
-        return
-    if b and b["stage"] == "name":
-        if msg.text:
+            await show_password(b)
+        else:
             b["name"] = safe_name(msg.text)
-            await edit(b["msg"], f"Archive name: <b>{esc(b['name'])}</b>\nConfirm or send another name.",
-                       kb([[("Skip", f"name:{b['token']}:skip"), ("OK", f"name:{b['token']}:ok")],
-                           [("❌ Cancel", f"stop:{b['token']}")]]))
+            await show_name(b)
         return
     media = msg.document or msg.video or msg.audio or msg.voice or msg.video_note or msg.animation or (msg.photo[-1] if msg.photo else None)
     if not media:
@@ -181,13 +195,15 @@ async def receive(update, ctx):
         return
     total = sum(x["size"] for x in b["files"]) if b else 0
     if total + size > MAX_INPUT:
-        await msg.reply_text("Batch exceeds the 490 MiB limit.")
-        return
+        pass  # Oversized batches can be corrected before compression.
     name = getattr(media, "file_name", None)
     if not name:
         suffix = ".jpg" if msg.photo else ".ogg" if msg.voice else ".mp3" if msg.audio else ".mp4" if (msg.video or msg.video_note or msg.animation) else ".bin"
         name = f"file_{msg.message_id}{suffix}"
-    item = dict(id=media.file_id, unique=media.file_unique_id, size=size, name=safe_name(name))
+    item = dict(id=media.file_id, unique=media.file_unique_id, size=size, name=safe_name(name), mid=msg.message_id)
+    if b and b["stage"] != "collect":
+        await msg.reply_text("Finish or cancel the current selection first.")
+        return
     if not b:
         token = uuid.uuid4().hex[:12]
         menu = await msg.reply_text("Preparing batch…")
@@ -242,10 +258,12 @@ async def run_job(k, b, bot):
                 caption = (f"Original: {total / MIB:.2f} MiB\n"
                            f"Saved: {(total - size) / MIB:.2f} MiB\n"
                            f"Files: {len(items)}\nCompressing time: {stats['seconds']:.2f} s\n"
-                           f"CPU avg: {stats['cpu']:.1f}%\nRAM peak: {stats['ram'] / MIB:.2f} MiB")
+                           f"CPU avg: {stats['cpu']:.1f}%\nRAM peak: {stats['ram'] / MIB:.2f} MiB\n"
+                           f"Password Protected: {'Yes' if b.get('password') else 'No'}")
+                caption = "<pre>" + esc(caption) + "</pre>"
             await edit(msg, f"📤 <i>Uploading</i> <b>{esc(name)}</b>\n/cancel")
             with out.open("rb") as f:
-                await bot.send_document(k[0], document=f, filename=name, caption=caption, read_timeout=600, write_timeout=600,
+                await bot.send_document(k[0], document=f, filename=name, caption=caption, parse_mode="HTML", read_timeout=600, write_timeout=600,
                                         connect_timeout=60, pool_timeout=60)
             try:
                 record_job(len(items), total, out.stat().st_size)
@@ -253,7 +271,7 @@ async def run_job(k, b, bot):
                 log.exception("Could not save monthly statistics")
             await edit(msg, f"✅ Uploaded <b>{esc(name)}</b>")
     except asyncio.CancelledError:
-        await edit(msg, "❌ Cancelled.")
+        await edit(msg, "<u>✖️ Cancelled</u>")
         raise
     except Exception as exc:
         log.exception("Job failed")
@@ -286,36 +304,43 @@ async def callback(update, ctx):
     data = q.data or ""
     parts = data.split(":")
     uid = k[1]
-    if parts[0] in ("fmt", "name", "pass", "stop"):
+    if parts[0] in ("fmt", "name", "pass", "stop", "remove", "next", "back"):
         b = batches.get(k)
         if not b or len(parts) < 2 or b["token"] != parts[1] or q.message.message_id != b["msg"].message_id:
             return
         if parts[0] == "stop":
             batches.pop(k, None)
-            await edit(b["msg"], "Cancelled.")
+            await edit(b["msg"], "<u>✖️ Cancelled</u>")
+        elif parts[0] == "remove" and b["stage"] == "collect":
+            b["files"] = [x for x in b["files"] if str(x["mid"]) != parts[2]]
+            if not b["files"]:
+                batches.pop(k, None)
+                await edit(b["msg"], "<u>✖️ Cancelled</u>")
+            else:
+                await show_batch(b)
+        elif parts[0] == "back" and b["stage"] in ("name", "password"):
+            if b["stage"] == "password":
+                b["stage"] = "name"
+                await show_name(b)
+            else:
+                b["stage"] = "collect"
+                await show_batch(b)
         elif parts[0] == "fmt" and b["stage"] == "collect":
             if parts[2] not in ("zip", "7z"):
                 await q.answer("Not implemented yet.", show_alert=True)
                 return
+            if sum(x["size"] for x in b["files"]) > MAX_INPUT:
+                return
             b["format"] = parts[2]
             b["stage"] = "name"
-            b["name"] = Path(b["files"][0]["name"]).stem or "archive"
-            await edit(b["msg"], f"Send the archive name, or use <b>{esc(b['name'])}</b>.",
-                       kb([[("Skip", f"name:{b['token']}:skip"), ("OK", f"name:{b['token']}:ok")],
-                           [("❌ Cancel", f"stop:{b['token']}")]]))
-        elif parts[0] == "name" and b["stage"] == "name":
-            if parts[2] == "skip":
+            b["name"] = None
+            await show_name(b)
+        elif parts[0] == "next" and b["stage"] == "name":
+            if not b.get("name"):
                 b["name"] = Path(b["files"][0]["name"]).stem or "archive"
             b["stage"] = "password"
-            b["password"] = None
-            await edit(b["msg"], "Set Password\nSend a password, or press Skip for no password.",
-                       kb([[("Skip", f"pass:{b['token']}:skip"), ("OK", f"pass:{b['token']}:ok")],
-                           [("❌ Cancel", f"stop:{b['token']}")]]))
+            await show_password(b)
         elif parts[0] == "pass" and b["stage"] == "password":
-            if parts[2] == "ok" and not b.get("password"):
-                return
-            if parts[2] == "skip":
-                b["password"] = None
             batches.pop(k, None)
             tasks[k] = asyncio.create_task(run_job(k, b, ctx.bot))
         return
@@ -380,6 +405,8 @@ async def cleanup_worker():
             store.cleanup()
 
 async def post_init(app):
+    await app.bot.set_my_commands([BotCommand("start", "Start AnyZip"), BotCommand("options", "Archive settings"), BotCommand("monthly", "Monthly statistics")])
+    await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     app.bot_data["cleaner"] = asyncio.create_task(cleanup_worker())
 
 async def post_shutdown(app):
@@ -400,7 +427,7 @@ def main():
         if os.getenv("BOT_API_LOCAL", "").lower() == "true":
             builder = builder.local_mode(True)
     app = builder.build()
-    for command, handler in [("start", start), ("menu", start), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd),
+    for command, handler in [("start", start), ("menu", start), ("monthly", monthly_cmd), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd),
                              ("adduser", user_admin), ("removeuser", user_admin), ("users", user_admin)]:
         app.add_handler(CommandHandler(command, handler))
     app.add_handler(CallbackQueryHandler(callback))
