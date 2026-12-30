@@ -10,7 +10,7 @@ from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, Updat
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
-from archive import make_zip
+from archive import make_archive
 from storage import Storage, MAX_INPUT, MIB, safe_name
 
 logging.basicConfig(level=logging.INFO)
@@ -24,6 +24,49 @@ try:
     users = set(json.loads(users_file.read_text()))
 except FileNotFoundError:
     users = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip().isdigit()}
+
+caption_types = {}
+caption_file = ROOT / "captions.json"
+try:
+    caption_types.update(json.loads(caption_file.read_text()))
+except FileNotFoundError:
+    pass
+
+def save_captions():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = caption_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(caption_types))
+    tmp.replace(caption_file)
+
+def menu():
+    return kb([[("Start", "menu:start"), ("Option", "opt:back"), ("Monthly", "menu:monthly")]])
+
+monthly_file = ROOT / "monthly.json"
+try:
+    monthly = json.loads(monthly_file.read_text())
+except FileNotFoundError:
+    monthly = {}
+
+def month_key():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+def record_job(count, original, output):
+    m = monthly.setdefault(month_key(), {"jobs": 0, "files": 0, "original": 0, "output": 0})
+    m["jobs"] += 1
+    m["files"] += count
+    m["original"] += original
+    m["output"] += output
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = monthly_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(monthly))
+    tmp.replace(monthly_file)
+
+def monthly_report():
+    m = monthly.get(month_key(), {})
+    return (f"Monthly — {month_key()} (UTC)\nArchives: {m.get('jobs', 0)}\n"
+            f"Files: {m.get('files', 0)}\nOriginal: {m.get('original', 0) / MIB:.2f} MiB\n"
+            f"Output: {m.get('output', 0) / MIB:.2f} MiB")
 
 batches = {}
 tasks = {}
@@ -42,11 +85,12 @@ def kb(rows):
     return K([[B(label, callback_data=data) for label, data in row] for row in rows])
 
 def batch_menu(token):
-    return kb([[("ZIP", f"fmt:{token}:zip"), ("RAR", f"fmt:{token}:rar"), ("UNK", f"fmt:{token}:unk")],
+    return kb([[("ZIP", f"fmt:{token}:zip"), ("7Z", f"fmt:{token}:7z"), ("RAR", f"fmt:{token}:rar")],
+               [("UNK", f"fmt:{token}:unk")],
                [("❌ Cancel", f"stop:{token}")]])
 
 def options(uid):
-    rows = [[("UNK Mode", "opt:unk")], [("Clean Storage", "opt:clean"), ("Delete Files", "opt:delete")],
+    rows = [[("Caption Type", "opt:caption"), ("UNK Mode", "opt:unk")], [("Storage", "opt:clean"), ("Delete Files", "opt:delete")],
             [("Help", "opt:help")]]
     if uid in admins:
         rows.append([("Manage Users", "opt:users")])
@@ -76,7 +120,7 @@ async def show_batch(b):
 
 async def start(update, ctx):
     if allowed(update):
-        await update.effective_message.reply_text("Send files to create a ZIP archive. /options for settings, /cancel to stop.")
+        await update.effective_message.reply_text("AnyZip Menu", reply_markup=menu())
     else:
         await update.effective_message.reply_text("Access denied.")
 
@@ -86,7 +130,7 @@ async def options_cmd(update, ctx):
 
 async def help_cmd(update, ctx):
     if allowed(update):
-        await update.effective_message.reply_text("Send one or more files, then select ZIP. RAR and UNK are placeholders. /cancel stops a job. /options opens settings. Maximum input: 490 MiB; available disk space may impose a lower limit.")
+        await update.effective_message.reply_text("Send one or more files, then select ZIP or 7Z. RAR and UNK are placeholders. /cancel stops a job. /options opens settings. Maximum input: 490 MiB; available disk space may impose a lower limit.")
 
 async def cancel_cmd(update, ctx):
     if not allowed(update):
@@ -110,6 +154,17 @@ async def receive(update, ctx):
         await msg.reply_text("A job is running. Use /cancel to stop it.")
         return
     b = batches.get(k)
+    if b and b["stage"] == "password":
+        if msg.text:
+            b["password"] = msg.text
+            try:
+                await msg.delete()
+            except TelegramError:
+                pass
+            await edit(b["msg"], "Password entered. Press OK to confirm or Skip for no password.",
+                       kb([[("Skip", f"pass:{b['token']}:skip"), ("OK", f"pass:{b['token']}:ok")],
+                           [("❌ Cancel", f"stop:{b['token']}")]]))
+        return
     if b and b["stage"] == "name":
         if msg.text:
             b["name"] = safe_name(msg.text)
@@ -174,16 +229,28 @@ async def run_job(k, b, bot):
                 protected.add(p)
                 paths.append((p, item["name"]))
             name = safe_name(b["name"])
-            if not name.lower().endswith(".zip"):
-                name += ".zip"
+            ext = "." + b.get("format", "zip")
+            if not name.lower().endswith(ext):
+                name += ext
             out = work / name
             async def progress(n):
                 await edit(msg, f"🗜 <i>Compressing</i> {len(items)} Files <b>{n}%</b>\n/cancel")
-            await make_zip(paths, out, total, progress)
+            stats = await make_archive(paths, out, total, progress, b.get("format", "zip"), b.get("password"))
+            caption = None
+            if caption_types.get(str(k[1]), "none") == "specs":
+                size = out.stat().st_size
+                caption = (f"Original: {total / MIB:.2f} MiB\n"
+                           f"Saved: {(total - size) / MIB:.2f} MiB\n"
+                           f"Files: {len(items)}\nCompressing time: {stats['seconds']:.2f} s\n"
+                           f"CPU avg: {stats['cpu']:.1f}%\nRAM peak: {stats['ram'] / MIB:.2f} MiB")
             await edit(msg, f"📤 <i>Uploading</i> <b>{esc(name)}</b>\n/cancel")
             with out.open("rb") as f:
-                await bot.send_document(k[0], document=f, filename=name, read_timeout=600, write_timeout=600,
+                await bot.send_document(k[0], document=f, filename=name, caption=caption, read_timeout=600, write_timeout=600,
                                         connect_timeout=60, pool_timeout=60)
+            try:
+                record_job(len(items), total, out.stat().st_size)
+            except OSError:
+                log.exception("Could not save monthly statistics")
             await edit(msg, f"✅ Uploaded <b>{esc(name)}</b>")
     except asyncio.CancelledError:
         await edit(msg, "❌ Cancelled.")
@@ -196,6 +263,20 @@ async def run_job(k, b, bot):
             shutil.rmtree(work, ignore_errors=True)
         tasks.pop(k, None)
 
+def storage_report():
+    def size(folder):
+        return sum(p.stat().st_size for p in folder.rglob("*") if p.is_file()) if folder.exists() else 0
+    cache = size(store.cache)
+    jobs = size(store.jobs)
+    system = sum(p.stat().st_size for p in ROOT.iterdir() if p.is_file())
+    disk = shutil.disk_usage(ROOT)
+    return (f"Storage\nSystem/settings: {system / MIB:.2f} MiB\n"
+            f"Uploaded/cached files: {cache / MIB:.2f} MiB\n"
+            f"Temporary jobs: {jobs / MIB:.2f} MiB\n"
+            f"Disk used: {disk.used / MIB:.2f} MiB / {disk.total / MIB:.2f} MiB\n"
+            f"Disk free: {disk.free / MIB:.2f} MiB\n"
+            f"Other disk usage: {max(0, disk.used - system - cache - jobs) / MIB:.2f} MiB")
+
 async def callback(update, ctx):
     q = update.callback_query
     await q.answer()
@@ -205,7 +286,7 @@ async def callback(update, ctx):
     data = q.data or ""
     parts = data.split(":")
     uid = k[1]
-    if parts[0] in ("fmt", "name", "stop"):
+    if parts[0] in ("fmt", "name", "pass", "stop"):
         b = batches.get(k)
         if not b or len(parts) < 2 or b["token"] != parts[1] or q.message.message_id != b["msg"].message_id:
             return
@@ -213,9 +294,10 @@ async def callback(update, ctx):
             batches.pop(k, None)
             await edit(b["msg"], "Cancelled.")
         elif parts[0] == "fmt" and b["stage"] == "collect":
-            if parts[2] != "zip":
+            if parts[2] not in ("zip", "7z"):
                 await q.answer("Not implemented yet.", show_alert=True)
                 return
+            b["format"] = parts[2]
             b["stage"] = "name"
             b["name"] = Path(b["files"][0]["name"]).stem or "archive"
             await edit(b["msg"], f"Send the archive name, or use <b>{esc(b['name'])}</b>.",
@@ -224,10 +306,30 @@ async def callback(update, ctx):
         elif parts[0] == "name" and b["stage"] == "name":
             if parts[2] == "skip":
                 b["name"] = Path(b["files"][0]["name"]).stem or "archive"
+            b["stage"] = "password"
+            b["password"] = None
+            await edit(b["msg"], "Set Password\nSend a password, or press Skip for no password.",
+                       kb([[("Skip", f"pass:{b['token']}:skip"), ("OK", f"pass:{b['token']}:ok")],
+                           [("❌ Cancel", f"stop:{b['token']}")]]))
+        elif parts[0] == "pass" and b["stage"] == "password":
+            if parts[2] == "ok" and not b.get("password"):
+                return
+            if parts[2] == "skip":
+                b["password"] = None
             batches.pop(k, None)
             tasks[k] = asyncio.create_task(run_job(k, b, ctx.bot))
         return
-    if data == "opt:back":
+    if data == "menu:start":
+        await edit(q.message, "Send files to create an archive. /cancel stops a job.", menu())
+    elif data == "menu:monthly":
+        await edit(q.message, monthly_report(), menu())
+    elif data == "opt:caption":
+        await edit(q.message, "Caption Type", kb([[("No Caption", "caption:none")], [("File Specs", "caption:specs")], [("⬅ Back", "opt:back")]]))
+    elif parts[0] == "caption" and len(parts) == 2 and parts[1] in ("none", "specs"):
+        caption_types[str(uid)] = parts[1]
+        save_captions()
+        await edit(q.message, "Caption Type: " + ("No Caption" if parts[1] == "none" else "File Specs"), kb([[("⬅ Back", "opt:back")]]))
+    elif data == "opt:back":
         await edit(q.message, "AnyZip Options", options(uid))
     elif data == "opt:close":
         await edit(q.message, "Closed.")
@@ -238,14 +340,14 @@ async def callback(update, ctx):
     elif data == "opt:errors":
         await edit(q.message, "Errors and Causes\n\nDISK: Insufficient free disk space. Clean Storage or reduce the batch.\nDOWNLOAD: Telegram file unavailable or download limit exceeded.\nUPLOAD: Telegram or network rejected the archive.\nOTHER: Retry and check deployment logs.", kb([[("⬅ Back", "opt:help")]]))
     elif data == "opt:clean":
-        await edit(q.message, "Delete all cached inputs and temporary files? Active jobs must finish first.", kb([[("Yes, clean", "clean:yes"), ("No", "opt:back")]]))
+        await edit(q.message, storage_report(), kb([[("Clean", "clean:yes"), ("⬅ Back", "opt:back")]]))
     elif data == "clean:yes":
         if job_lock.locked():
             await edit(q.message, "A job is running. Try again after it finishes.", back())
         else:
             async with job_lock:
                 store.clean_all()
-            await edit(q.message, "Storage cleaned.", back())
+            await edit(q.message, "Storage cleaned.\n" + storage_report(), kb([[("Clean", "clean:yes"), ("⬅ Back", "opt:back")]]))
     elif data == "opt:delete":
         await edit(q.message, "Delete recent bot messages?", kb([[("10", "delete:10"), ("24", "delete:24"), ("50", "delete:50"), ("100", "delete:100")], [("⬅ Back", "opt:back")]]))
     elif parts[0] == "delete":
@@ -298,7 +400,7 @@ def main():
         if os.getenv("BOT_API_LOCAL", "").lower() == "true":
             builder = builder.local_mode(True)
     app = builder.build()
-    for command, handler in [("start", start), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd),
+    for command, handler in [("start", start), ("menu", start), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd),
                              ("adduser", user_admin), ("removeuser", user_admin), ("users", user_admin)]:
         app.add_handler(CommandHandler(command, handler))
     app.add_handler(CallbackQueryHandler(callback))
