@@ -24,3 +24,21 @@ class ArchiveTests(unittest.TestCase):
                     self.assertEqual(z.read("a.txt"), b"hello")
                 self.assertIn("seconds", stats)
         asyncio.run(run())
+
+    def test_encrypted(self):
+        import subprocess
+        async def run():
+            with tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                src = root / "input"
+                src.write_bytes(b"secret data")
+                async def report(n):
+                    pass
+                for fmt in ("zip", "7z"):
+                    out = root / ("out." + fmt)
+                    await make_archive([(src, "a.txt")], out, 11, report, fmt, "test-password")
+                    wrong = subprocess.run(["7zz", "t", "-pwrong", str(out)], capture_output=True)
+                    self.assertNotEqual(wrong.returncode, 0)
+                    right = subprocess.run(["7zz", "t", "-ptest-password", str(out)], capture_output=True)
+                    self.assertEqual(right.returncode, 0, right.stderr)
+        asyncio.run(run())
