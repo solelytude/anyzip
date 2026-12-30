@@ -41,6 +41,33 @@ def save_captions():
 def menu():
     return kb([[("Start", "menu:start"), ("Option", "opt:back"), ("Monthly", "menu:monthly")]])
 
+monthly_file = ROOT / "monthly.json"
+try:
+    monthly = json.loads(monthly_file.read_text())
+except FileNotFoundError:
+    monthly = {}
+
+def month_key():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc).strftime("%Y-%m")
+
+def record_job(count, original, output):
+    m = monthly.setdefault(month_key(), {"jobs": 0, "files": 0, "original": 0, "output": 0})
+    m["jobs"] += 1
+    m["files"] += count
+    m["original"] += original
+    m["output"] += output
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = monthly_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(monthly))
+    tmp.replace(monthly_file)
+
+def monthly_report():
+    m = monthly.get(month_key(), {})
+    return (f"Monthly — {month_key()} (UTC)\nArchives: {m.get('jobs', 0)}\n"
+            f"Files: {m.get('files', 0)}\nOriginal: {m.get('original', 0) / MIB:.2f} MiB\n"
+            f"Output: {m.get('output', 0) / MIB:.2f} MiB")
+
 batches = {}
 tasks = {}
 job_lock = asyncio.Lock()
@@ -220,6 +247,10 @@ async def run_job(k, b, bot):
             with out.open("rb") as f:
                 await bot.send_document(k[0], document=f, filename=name, caption=caption, read_timeout=600, write_timeout=600,
                                         connect_timeout=60, pool_timeout=60)
+            try:
+                record_job(len(items), total, out.stat().st_size)
+            except OSError:
+                log.exception("Could not save monthly statistics")
             await edit(msg, f"✅ Uploaded <b>{esc(name)}</b>")
     except asyncio.CancelledError:
         await edit(msg, "❌ Cancelled.")
