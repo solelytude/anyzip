@@ -148,14 +148,15 @@ async def run_job(k, b, bot):
             await edit(msg, "Preparing storage…")
             items = b["files"]
             total = sum(x["size"] for x in items)
-            protected = {store.cached(x["unique"]) for x in items if store.hit(x["unique"])}
-            missing = {x["unique"]: x["size"] for x in items if not store.hit(x["unique"])}
+            cached = {x["unique"]: store.hit(x["unique"]) for x in items}
+            protected = {p for p in cached.values() if p is not None}
+            missing = {x["unique"]: x["size"] for x in items if cached[x["unique"]] is None}
             store.ensure_space(sum(missing.values()) + total + max(MIB, total // 100), protected)
             work = store.jobs / uuid.uuid4().hex
             work.mkdir()
             paths = []
             for i, item in enumerate(items, 1):
-                p = store.hit(item["unique"])
+                p = cached[item["unique"]]
                 if p is None:
                     p = store.cached(item["unique"])
                     partial = work / f"{i}.part"
@@ -166,6 +167,7 @@ async def run_job(k, b, bot):
                         if partial.stat().st_size != item["size"]:
                             raise OSError("Downloaded size differs from Telegram file size")
                         partial.replace(p)
+                        cached[item["unique"]] = p
                     finally:
                         partial.unlink(missing_ok=True)
                 protected.add(p)
