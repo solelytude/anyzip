@@ -1,12 +1,14 @@
 import hashlib
+import os
 import shutil
 import time
 from pathlib import Path
 
-TTL = 300
+TTL = max(1, int(os.getenv('ANYZIP_CACHE_TTL_SECONDS', '3600')))
 MIB = 1024 * 1024
 MAX_INPUT = 490 * MIB
-RESERVE = 32 * MIB
+RESERVE = max(0, int(os.getenv('ANYZIP_DISK_RESERVE_BYTES', str(32 * MIB))))
+CACHE_BUDGET = max(0, int(os.getenv('ANYZIP_STORAGE_BUDGET_BYTES', str(1024 * MIB))))
 
 def safe_name(name):
     name = str(name or "file").replace("\\", "/").split("/")[-1]
@@ -46,6 +48,17 @@ class Storage:
             if p not in protected and (force or time.time() - p.stat().st_mtime >= TTL):
                 if p.is_file():
                     p.unlink(missing_ok=True)
+
+    def trim_cache(self, incoming, protected=()):
+        protected = set(protected)
+        files = [p for p in self.cache.iterdir() if p.is_file()]
+        used = sum(p.stat().st_size for p in files)
+        for p in sorted(files, key=lambda p: p.stat().st_mtime):
+            if used + incoming <= CACHE_BUDGET:
+                break
+            if p not in protected:
+                used -= p.stat().st_size
+                p.unlink(missing_ok=True)
 
     def ensure_space(self, needed, protected=()):
         self.cleanup(protected)

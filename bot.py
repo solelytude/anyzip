@@ -15,7 +15,7 @@ from storage import Storage, MAX_INPUT, MIB, safe_name
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("anyzip")
-ROOT = Path(os.getenv("DATA_DIR", "data"))
+ROOT = Path(os.getenv("DATA_DIR", "/app/data"))
 store = Storage(ROOT / "storage")
 ADMIN = 1159022476
 admins = {int(x) for x in os.getenv("BOT_ADMIN_IDS", str(ADMIN)).split(",") if x.strip().isdigit()} or {ADMIN}
@@ -151,6 +151,7 @@ async def run_job(k, b, bot):
             cached = {x["unique"]: store.hit(x["unique"]) for x in items}
             protected = {p for p in cached.values() if p is not None}
             missing = {x["unique"]: x["size"] for x in items if cached[x["unique"]] is None}
+            store.trim_cache(sum(missing.values()), protected)
             store.ensure_space(sum(missing.values()) + total + max(MIB, total // 100), protected)
             work = store.jobs / uuid.uuid4().hex
             work.mkdir()
@@ -286,9 +287,13 @@ async def post_shutdown(app):
         await asyncio.gather(task, return_exceptions=True)
 
 def main():
-    token = os.environ["BOT_TOKEN"]
+    token = os.getenv("TELEGRAM_BOT_TOKEN") or os.environ["BOT_TOKEN"]
     builder = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown)
-    if os.getenv("BOT_API_BASE_URL"):
+    base = os.getenv("TELEGRAM_BOT_API_BASE_URL")
+    if base:
+        base = base.rstrip("/")
+        builder = builder.base_url(base + "/bot").base_file_url(base + "/file/bot").local_mode(True)
+    elif os.getenv("BOT_API_BASE_URL"):
         builder = builder.base_url(os.environ["BOT_API_BASE_URL"]).base_file_url(os.environ["BOT_API_FILE_URL"])
         if os.getenv("BOT_API_LOCAL", "").lower() == "true":
             builder = builder.local_mode(True)
