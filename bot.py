@@ -194,8 +194,6 @@ async def receive(update, ctx):
         await msg.reply_text("File size is unavailable; cannot add this file.")
         return
     total = sum(x["size"] for x in b["files"]) if b else 0
-    if total + size > MAX_INPUT:
-        pass  # Oversized batches can be corrected before compression.
     name = getattr(media, "file_name", None)
     if not name:
         suffix = ".jpg" if msg.photo else ".ogg" if msg.voice else ".mp3" if msg.audio else ".mp4" if (msg.video or msg.video_note or msg.animation) else ".bin"
@@ -295,6 +293,25 @@ def storage_report():
             f"Disk free: {disk.free / MIB:.2f} MiB\n"
             f"Other disk usage: {max(0, disk.used - system - cache - jobs) / MIB:.2f} MiB")
 
+async def edited_media(update, ctx):
+    # Telegram does not send ordinary message-deletion updates to bots.
+    # An edited source can be reconciled; explicit remove buttons handle deletion.
+    if not allowed(update):
+        return
+    b = batches.get(key(update))
+    msg = update.edited_message
+    if not b or b["stage"] != "collect" or not msg:
+        return
+    for item in b["files"]:
+        if item["mid"] == msg.message_id:
+            media = msg.document or msg.video or msg.audio or msg.voice or msg.video_note or msg.animation or (msg.photo[-1] if msg.photo else None)
+            if media and media.file_size:
+                item.update(id=media.file_id, unique=media.file_unique_id, size=media.file_size)
+                if getattr(media, "file_name", None):
+                    item["name"] = safe_name(media.file_name)
+                await show_batch(b)
+            return
+
 async def callback(update, ctx):
     q = update.callback_query
     await q.answer()
@@ -330,6 +347,7 @@ async def callback(update, ctx):
                 await q.answer("Not implemented yet.", show_alert=True)
                 return
             if sum(x["size"] for x in b["files"]) > MAX_INPUT:
+                await ctx.bot.send_message(k[0], "Reduce the batch to 490 MB or less before compressing.")
                 return
             b["format"] = parts[2]
             b["stage"] = "name"
@@ -431,6 +449,7 @@ def main():
                              ("adduser", user_admin), ("removeuser", user_admin), ("users", user_admin)]:
         app.add_handler(CommandHandler(command, handler))
     app.add_handler(CallbackQueryHandler(callback))
+    app.add_handler(MessageHandler(filters.UpdateType.EDITED_MESSAGE, edited_media))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, receive))
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
