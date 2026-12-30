@@ -274,7 +274,8 @@ def storage_report():
             f"Uploaded/cached files: {cache / MIB:.2f} MiB\n"
             f"Temporary jobs: {jobs / MIB:.2f} MiB\n"
             f"Disk used: {disk.used / MIB:.2f} MiB / {disk.total / MIB:.2f} MiB\n"
-            f"Disk free: {disk.free / MIB:.2f} MiB")
+            f"Disk free: {disk.free / MIB:.2f} MiB\n"
+            f"Other disk usage: {max(0, disk.used - system - cache - jobs) / MIB:.2f} MiB")
 
 async def callback(update, ctx):
     q = update.callback_query
@@ -318,7 +319,17 @@ async def callback(update, ctx):
             batches.pop(k, None)
             tasks[k] = asyncio.create_task(run_job(k, b, ctx.bot))
         return
-    if data == "opt:back":
+    if data == "menu:start":
+        await edit(q.message, "Send files to create an archive. /cancel stops a job.", menu())
+    elif data == "menu:monthly":
+        await edit(q.message, monthly_report(), menu())
+    elif data == "opt:caption":
+        await edit(q.message, "Caption Type", kb([[("No Caption", "caption:none")], [("File Specs", "caption:specs")], [("⬅ Back", "opt:back")]]))
+    elif parts[0] == "caption" and len(parts) == 2 and parts[1] in ("none", "specs"):
+        caption_types[str(uid)] = parts[1]
+        save_captions()
+        await edit(q.message, "Caption Type: " + ("No Caption" if parts[1] == "none" else "File Specs"), kb([[("⬅ Back", "opt:back")]]))
+    elif data == "opt:back":
         await edit(q.message, "AnyZip Options", options(uid))
     elif data == "opt:close":
         await edit(q.message, "Closed.")
