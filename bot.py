@@ -1,0 +1,302 @@
+import asyncio
+import json
+import logging
+import os
+import shutil
+import uuid
+from pathlib import Path
+
+from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, Update
+from telegram.error import TelegramError
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
+
+from archive import make_zip
+from storage import Storage, MAX_INPUT, MIB, safe_name
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("anyzip")
+ROOT = Path(os.getenv("DATA_DIR", "data"))
+store = Storage(ROOT / "storage")
+ADMIN = 1159022476
+admins = {int(x) for x in os.getenv("BOT_ADMIN_IDS", str(ADMIN)).split(",") if x.strip().isdigit()} or {ADMIN}
+users_file = ROOT / "users.json"
+try:
+    users = set(json.loads(users_file.read_text()))
+except FileNotFoundError:
+    users = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip().isdigit()}
+
+batches = {}
+tasks = {}
+job_lock = asyncio.Lock()
+
+def save_users():
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = users_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(sorted(users)))
+    tmp.replace(users_file)
+
+def allowed(update):
+    return update.effective_user and update.effective_user.id in (users | admins)
+
+def kb(rows):
+    return K([[B(label, callback_data=data) for label, data in row] for row in rows])
+
+def batch_menu(token):
+    return kb([[("ZIP", f"fmt:{token}:zip"), ("RAR", f"fmt:{token}:rar"), ("UNK", f"fmt:{token}:unk")],
+               [("❌ Cancel", f"stop:{token}")]])
+
+def options(uid):
+    rows = [[("UNK Mode", "opt:unk")], [("Clean Storage", "opt:clean"), ("Delete Files", "opt:delete")],
+            [("Help", "opt:help")]]
+    if uid in admins:
+        rows.append([("Manage Users", "opt:users")])
+    rows.append([("❌ Close", "opt:close")])
+    return kb(rows)
+
+def back():
+    return kb([[("⬅ Back", "opt:back")]])
+
+def key(update):
+    return (update.effective_chat.id, update.effective_user.id)
+
+async def edit(msg, text, markup=None):
+    try:
+        await msg.edit_text(text, reply_markup=markup, parse_mode="HTML")
+    except TelegramError as exc:
+        if "Message is not modified" not in str(exc):
+            log.warning("Message edit failed: %s", exc)
+
+def esc(s):
+    import html
+    return html.escape(str(s))
+
+async def show_batch(b):
+    total = sum(x["size"] for x in b["files"])
+    await edit(b["msg"], f"<b>{len(b['files'])} Files | {total / MIB:.2f} MB</b>\nChoose an archive format:", batch_menu(b["token"]))
+
+async def start(update, ctx):
+    if allowed(update):
+        await update.effective_message.reply_text("Send files to create a ZIP archive. /options for settings, /cancel to stop.")
+    else:
+        await update.effective_message.reply_text("Access denied.")
+
+async def options_cmd(update, ctx):
+    if allowed(update):
+        await update.effective_message.reply_text("AnyZip Options", reply_markup=options(update.effective_user.id))
+
+async def help_cmd(update, ctx):
+    if allowed(update):
+        await update.effective_message.reply_text("Send one or more files, then select ZIP. RAR and UNK are placeholders. /cancel stops a job. /options opens settings. Maximum input: 490 MiB; available disk space may impose a lower limit.")
+
+async def cancel_cmd(update, ctx):
+    if not allowed(update):
+        return
+    k = key(update)
+    b = batches.pop(k, None)
+    if b:
+        await edit(b["msg"], "Cancelled.")
+    t = tasks.get(k)
+    if t:
+        t.cancel()
+    if not b and not t:
+        await update.effective_message.reply_text("Nothing to cancel.")
+
+async def receive(update, ctx):
+    if not allowed(update):
+        return
+    k = key(update)
+    msg = update.effective_message
+    if k in tasks:
+        await msg.reply_text("A job is running. Use /cancel to stop it.")
+        return
+    b = batches.get(k)
+    if b and b["stage"] == "name":
+        if msg.text:
+            b["name"] = safe_name(msg.text)
+            await edit(b["msg"], f"Archive name: <b>{esc(b['name'])}</b>\nConfirm or send another name.",
+                       kb([[("Skip", f"name:{b['token']}:skip"), ("OK", f"name:{b['token']}:ok")],
+                           [("❌ Cancel", f"stop:{b['token']}")]]))
+        return
+    media = msg.document or msg.video or msg.audio or msg.voice or msg.video_note or msg.animation or (msg.photo[-1] if msg.photo else None)
+    if not media:
+        return
+    size = media.file_size
+    if size is None or size <= 0:
+        await msg.reply_text("File size is unavailable; cannot add this file.")
+        return
+    total = sum(x["size"] for x in b["files"]) if b else 0
+    if total + size > MAX_INPUT:
+        await msg.reply_text("Batch exceeds the 490 MiB limit.")
+        return
+    name = getattr(media, "file_name", None)
+    if not name:
+        suffix = ".jpg" if msg.photo else ".ogg" if msg.voice else ".mp3" if msg.audio else ".mp4" if (msg.video or msg.video_note or msg.animation) else ".bin"
+        name = f"file_{msg.message_id}{suffix}"
+    item = dict(id=media.file_id, unique=media.file_unique_id, size=size, name=safe_name(name))
+    if not b:
+        token = uuid.uuid4().hex[:12]
+        menu = await msg.reply_text("Preparing batch…")
+        b = batches[k] = dict(token=token, msg=menu, files=[], stage="collect")
+    b["files"].append(item)
+    await show_batch(b)
+
+async def run_job(k, b, bot):
+    work = None
+    msg = b["msg"]
+    try:
+        async with job_lock:
+            await edit(msg, "Preparing storage…")
+            items = b["files"]
+            total = sum(x["size"] for x in items)
+            protected = {store.cached(x["unique"]) for x in items if store.hit(x["unique"])}
+            missing = {x["unique"]: x["size"] for x in items if not store.hit(x["unique"])}
+            store.ensure_space(sum(missing.values()) + total + max(MIB, total // 100), protected)
+            work = store.jobs / uuid.uuid4().hex
+            work.mkdir()
+            paths = []
+            for i, item in enumerate(items, 1):
+                p = store.hit(item["unique"])
+                if p is None:
+                    p = store.cached(item["unique"])
+                    partial = work / f"{i}.part"
+                    await edit(msg, f"📥 <i>Downloading</i> {i}/{len(items)} <b>{esc(item['name'])}</b>\n/cancel")
+                    try:
+                        remote = await bot.get_file(item["id"], read_timeout=300, write_timeout=300)
+                        await remote.download_to_drive(custom_path=partial, read_timeout=300, write_timeout=300)
+                        if partial.stat().st_size != item["size"]:
+                            raise OSError("Downloaded size differs from Telegram file size")
+                        partial.replace(p)
+                    finally:
+                        partial.unlink(missing_ok=True)
+                protected.add(p)
+                paths.append((p, item["name"]))
+            name = safe_name(b["name"])
+            if not name.lower().endswith(".zip"):
+                name += ".zip"
+            out = work / name
+            async def progress(n):
+                await edit(msg, f"🗜 <i>Compressing</i> {len(items)} Files <b>{n}%</b>\n/cancel")
+            await make_zip(paths, out, total, progress)
+            await edit(msg, f"📤 <i>Uploading</i> <b>{esc(name)}</b>\n/cancel")
+            with out.open("rb") as f:
+                await bot.send_document(k[0], document=f, filename=name, read_timeout=600, write_timeout=600,
+                                        connect_timeout=60, pool_timeout=60)
+            await edit(msg, f"✅ Uploaded <b>{esc(name)}</b>")
+    except asyncio.CancelledError:
+        await edit(msg, "❌ Cancelled.")
+        raise
+    except Exception as exc:
+        log.exception("Job failed")
+        await edit(msg, f"❌ Processing failed: {esc(str(exc)[:500])}\nSee /options → Help → Errors and Causes.")
+    finally:
+        if work:
+            shutil.rmtree(work, ignore_errors=True)
+        tasks.pop(k, None)
+
+async def callback(update, ctx):
+    q = update.callback_query
+    await q.answer()
+    if not allowed(update):
+        return
+    k = key(update)
+    data = q.data or ""
+    parts = data.split(":")
+    uid = k[1]
+    if parts[0] in ("fmt", "name", "stop"):
+        b = batches.get(k)
+        if not b or len(parts) < 2 or b["token"] != parts[1] or q.message.message_id != b["msg"].message_id:
+            return
+        if parts[0] == "stop":
+            batches.pop(k, None)
+            await edit(b["msg"], "Cancelled.")
+        elif parts[0] == "fmt" and b["stage"] == "collect":
+            if parts[2] != "zip":
+                await q.answer("Not implemented yet.", show_alert=True)
+                return
+            b["stage"] = "name"
+            b["name"] = Path(b["files"][0]["name"]).stem or "archive"
+            await edit(b["msg"], f"Send the archive name, or use <b>{esc(b['name'])}</b>.",
+                       kb([[("Skip", f"name:{b['token']}:skip"), ("OK", f"name:{b['token']}:ok")],
+                           [("❌ Cancel", f"stop:{b['token']}")]]))
+        elif parts[0] == "name" and b["stage"] == "name":
+            if parts[2] == "skip":
+                b["name"] = Path(b["files"][0]["name"]).stem or "archive"
+            batches.pop(k, None)
+            tasks[k] = asyncio.create_task(run_job(k, b, ctx.bot))
+        return
+    if data == "opt:back":
+        await edit(q.message, "AnyZip Options", options(uid))
+    elif data == "opt:close":
+        await edit(q.message, "Closed.")
+    elif data == "opt:unk":
+        await edit(q.message, "UNK Mode — not implemented yet.", back())
+    elif data == "opt:help":
+        await edit(q.message, "Help", kb([[("Errors and Causes", "opt:errors")], [("⬅ Back", "opt:back")]]))
+    elif data == "opt:errors":
+        await edit(q.message, "Errors and Causes\n\nDISK: Insufficient free disk space. Clean Storage or reduce the batch.\nDOWNLOAD: Telegram file unavailable or download limit exceeded.\nUPLOAD: Telegram or network rejected the archive.\nOTHER: Retry and check deployment logs.", kb([[("⬅ Back", "opt:help")]]))
+    elif data == "opt:clean":
+        await edit(q.message, "Delete all cached inputs and temporary files? Active jobs must finish first.", kb([[("Yes, clean", "clean:yes"), ("No", "opt:back")]]))
+    elif data == "clean:yes":
+        if job_lock.locked():
+            await edit(q.message, "A job is running. Try again after it finishes.", back())
+        else:
+            async with job_lock:
+                store.clean_all()
+            await edit(q.message, "Storage cleaned.", back())
+    elif data == "opt:delete":
+        await edit(q.message, "Delete recent bot messages?", kb([[("10", "delete:10"), ("24", "delete:24"), ("50", "delete:50"), ("100", "delete:100")], [("⬅ Back", "opt:back")]]))
+    elif parts[0] == "delete":
+        await edit(q.message, "Delete Files is unavailable until message tracking is enabled.", back())
+    elif data == "opt:users" and uid in admins:
+        await edit(q.message, "Manage Users: send /adduser ID or /removeuser ID. /users lists authorized users.", back())
+
+async def user_admin(update, ctx):
+    if update.effective_user.id not in admins:
+        return
+    cmd = update.effective_message.text.split()[0].split("@")[0]
+    if cmd == "/users":
+        await update.effective_message.reply_text("Authorized: " + ", ".join(map(str, sorted(users | admins))))
+        return
+    if len(ctx.args) != 1 or not ctx.args[0].isdigit():
+        await update.effective_message.reply_text("Provide one numeric user ID.")
+        return
+    uid = int(ctx.args[0])
+    if cmd == "/adduser":
+        users.add(uid)
+    elif uid not in admins:
+        users.discard(uid)
+    save_users()
+    await update.effective_message.reply_text("Users updated.")
+
+async def cleanup_worker():
+    while True:
+        await asyncio.sleep(30)
+        if not job_lock.locked():
+            store.cleanup()
+
+async def post_init(app):
+    app.bot_data["cleaner"] = asyncio.create_task(cleanup_worker())
+
+async def post_shutdown(app):
+    task = app.bot_data.get("cleaner")
+    if task:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+def main():
+    token = os.environ["BOT_TOKEN"]
+    builder = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown)
+    if os.getenv("BOT_API_BASE_URL"):
+        builder = builder.base_url(os.environ["BOT_API_BASE_URL"]).base_file_url(os.environ["BOT_API_FILE_URL"])
+        if os.getenv("BOT_API_LOCAL", "").lower() == "true":
+            builder = builder.local_mode(True)
+    app = builder.build()
+    for command, handler in [("start", start), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd),
+                             ("adduser", user_admin), ("removeuser", user_admin), ("users", user_admin)]:
+        app.add_handler(CommandHandler(command, handler))
+    app.add_handler(CallbackQueryHandler(callback))
+    app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, receive))
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+if __name__ == "__main__":
+    main()
