@@ -1,5 +1,6 @@
 import asyncio
 import os
+import shutil
 import tempfile
 import time
 import zipfile
@@ -56,7 +57,10 @@ async def make_archive(files, output, total, report, fmt="zip", password=None):
                 used = set()
                 for path, name in files:
                     os.link(path, os.path.join(tmp, unique_name(name, used)))
-                cmd = ["7zz", "a", "-y", "-t" + fmt, "-mx=5"]
+                exe = shutil.which("7zz") or shutil.which("7z")
+                if not exe:
+                    raise OSError("7-Zip is not installed")
+                cmd = [exe, "a", "-y", "-t" + fmt, "-mx=5"]
                 if password:
                     cmd.append("-p" + password)
                     cmd.append("-mem=AES256" if fmt == "zip" else "-mhe=on")
@@ -76,3 +80,6 @@ async def make_archive(files, output, total, report, fmt="zip", password=None):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
     return {"seconds": time.monotonic() - start, "cpu": sum(samples) / len(samples) if samples else 0.0, "ram": peak}
+
+async def make_zip(files, output, total, report):
+    return await make_archive(files, output, total, report, "zip")

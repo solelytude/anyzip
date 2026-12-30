@@ -27,6 +27,9 @@ class ArchiveTests(unittest.TestCase):
 
     def test_encrypted(self):
         import subprocess
+        import shutil
+        exe = shutil.which('7zz') or shutil.which('7z')
+        self.assertIsNotNone(exe)
         async def run():
             with tempfile.TemporaryDirectory() as d:
                 root = Path(d)
@@ -37,8 +40,8 @@ class ArchiveTests(unittest.TestCase):
                 for fmt in ("zip", "7z"):
                     out = root / ("out." + fmt)
                     await make_archive([(src, "a.txt")], out, 11, report, fmt, "test-password")
-                    wrong = subprocess.run(["7zz", "t", "-pwrong", str(out)], capture_output=True)
+                    wrong = subprocess.run([exe, "t", "-pwrong", str(out)], capture_output=True)
                     self.assertNotEqual(wrong.returncode, 0)
-                    right = subprocess.run(["7zz", "t", "-ptest-password", str(out)], capture_output=True)
+                    right = subprocess.run([exe, "t", "-ptest-password", str(out)], capture_output=True)
                     self.assertEqual(right.returncode, 0, right.stderr)
         asyncio.run(run())
