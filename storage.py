@@ -62,10 +62,13 @@ class Storage:
 
     def ensure_space(self, needed, protected=()):
         self.cleanup(protected)
-        if shutil.disk_usage(self.root).free < needed + RESERVE:
+        def available():
+            used = sum(p.stat().st_size for p in self.root.rglob("*") if p.is_file())
+            return min(shutil.disk_usage(self.root).free, max(0, CACHE_BUDGET - used))
+        if available() < needed + RESERVE:
             self.cleanup(protected, force=True)
-        if shutil.disk_usage(self.root).free < needed + RESERVE:
-            raise OSError("Not enough disk space for this operation")
+        if available() < needed + RESERVE:
+            raise OSError("Not enough managed disk space for this operation")
 
     def clean_all(self):
         # Caller holds the global job lock.
