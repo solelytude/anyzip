@@ -363,8 +363,9 @@ async def run_extract(k, s, bot, indices):
                         parse_mode="HTML", read_timeout=600, write_timeout=600, connect_timeout=60, pool_timeout=60)
                 out.unlink()
             await edit(msg, f"✅ Extracted and uploaded {len(outputs)} file(s).")
-            await bot.send_message(k[0], "To delete the cached parent archive, reply to this message with /Delete.",
+            instruction = await bot.send_message(k[0], "To delete the cached parent archive, reply to this message with /Delete.",
                                    reply_to_message_id=item["mid"])
+            delete_files.remember_archive(bot.id, k[0], instruction.message_id, k[1], item["unique"])
     except asyncio.CancelledError:
         await edit(msg, "❌ Cancelled")
         raise
@@ -424,14 +425,18 @@ async def delete_archive_cmd(update, ctx):
     if not allowed(update): return
     msg = update.effective_message
     parent = msg.reply_to_message
-    if parent and not parent.document:
-        parent = parent.reply_to_message
-    item = archive_source(parent) if parent else None
-    if not item or not parent.from_user or parent.from_user.id != update.effective_user.id:
+    unique = None
+    if parent:
+        unique = delete_files.archive_for_instruction(ctx.bot.id, msg.chat_id, parent.message_id, update.effective_user.id)
+        if not unique:
+            item = archive_source(parent)
+            if item and parent.from_user and parent.from_user.id == update.effective_user.id:
+                unique = item["unique"]
+    if not unique:
         await msg.reply_text("Reply to your archive or its /Delete instruction.")
         return
     async with job_lock:
-        path = store.cached(item["unique"])
+        path = store.cached(unique)
         existed = path.exists()
         path.unlink(missing_ok=True)
     await msg.reply_text("🗑 Cached archive deleted." if existed else "Archive is not cached.")

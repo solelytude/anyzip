@@ -86,13 +86,22 @@ async def list_archive(path, password=None):
                 return items
         except zipfile.BadZipFile as exc:
             raise ExtractError("Invalid ZIP archive") from exc
-    args = [executable(), "l", "-slt", "-sccUTF-8", "-p" + (password or "__anyzip_no_password__"), "--", str(path)]
+    args = [executable(), "l", "-slt", "-sccUTF-8", "-p__anyzip_no_password__", "--", str(path)]
     code, text = await command(args)
+    header_protected = False
+    if code and password:
+        args[4] = "-p" + password
+        code, text = await command(args)
+        header_protected = code == 0
     if code:
         if any(s in text.lower() for s in ("password", "encrypted", "wrong password")):
             raise PasswordRequired("Password required or incorrect")
         raise ExtractError("Cannot read archive: " + text[-350:])
-    return parse_listing(text)
+    items = parse_listing(text)
+    if header_protected:
+        for item in items:
+            item["encrypted"] = True
+    return items
 
 async def extract_member(path, item, output, password=None):
     # 7-Zip supports AES ZIP, 7z and RAR; stdout avoids path traversal and links.
