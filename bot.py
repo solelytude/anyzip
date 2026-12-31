@@ -231,6 +231,217 @@ async def show_password(b):
     await edit(b["msg"], prompt + selected,
                kb([[("❌ Cancel", f"stop:{b['token']}"), ("◀️ Back", f"back:{b['token']}"), ("📦 Compress", f"pass:{b['token']}:go")]]))
 
+
+# Extraction sessions are separate from compression batches. Tokens bind buttons
+# to the originating user, chat and menu message.
+import extract as extractor
+extract_sessions = {}
+
+def archive_source(msg):
+    doc = msg.document
+    if not doc or not doc.file_name:
+        return None
+    if Path(doc.file_name).suffix.lower() not in (".zip", ".7z", ".rar", ".cbz", ".cb7"):
+        return None
+    if not doc.file_size:
+        return None
+    return dict(id=doc.file_id, unique=doc.file_unique_id, size=doc.file_size,
+                name=safe_name(doc.file_name), mid=msg.message_id)
+
+async def extract_offer(k, msg, item):
+    token = uuid.uuid4().hex[:12]
+    panel = await msg.reply_text("Archive received. Extract or cancel?",
+        reply_markup=kb([[("📂 Extract", f"ex:{token}:open"), ("❌ Cancel", f"ex:{token}:cancel")]]))
+    extract_sessions[k] = dict(token=token, msg=panel, item=item, stage="offer", selected=set())
+
+def extract_keys(s):
+    return kb([[("🔑 Enter password", f"ex:{s['token']}:password"),
+                ("▶️ Continue", f"ex:{s['token']}:load")],
+               [("❌ Cancel", f"ex:{s['token']}:cancel")]])
+
+async def extract_password_prompt(s):
+    s["stage"] = "password"
+    await edit(s["msg"], "🔐 Enter the <b>Password</b>:\nSend it now, or continue without a password.", extract_keys(s))
+
+def extract_page(s):
+    items = s["items"]
+    page = s.get("page", 0)
+    pages = max(1, (len(items) + 7) // 8)
+    page = min(page, pages - 1)
+    s["page"] = page
+    token = s["token"]
+    rows = [[("📂 All Files", f"ex:{token}:all"), ("📤 Extract selected", f"ex:{token}:run")]]
+    for i in range(page * 8, min(len(items), (page + 1) * 8)):
+        item = items[i]
+        label = ("☑️ " if i in s["selected"] else "⬜ ") + item["name"]
+        rows.append([(label[:100], f"ex:{token}:toggle:{i}")])
+    nav = []
+    if page: nav.append(("◀️", f"ex:{token}:page:{page-1}"))
+    if page + 1 < pages: nav.append(("▶️", f"ex:{token}:page:{page+1}"))
+    if nav: rows.append(nav)
+    rows.append([("❌ Cancel", f"ex:{token}:cancel")])
+    return kb(rows), pages
+
+async def show_extract(s):
+    markup, pages = extract_page(s)
+    await edit(s["msg"], f"📂 Archive contents — {len(s['items'])} files\n"
+        f"Selected: {len(s['selected'])} | Page {s['page']+1}/{pages}", markup)
+
+async def load_extract(k, s, bot):
+    msg, item = s["msg"], s["item"]
+    try:
+        async with job_lock:
+            await edit(msg, "📥 Downloading archive…\n/cancel")
+            path = store.hit(item["unique"])
+            if path is None:
+                store.trim_cache(item["size"])
+                store.ensure_space(item["size"])
+                path = store.cached(item["unique"])
+                partial = path.with_suffix(".part")
+                try:
+                    remote = await bot.get_file(item["id"], read_timeout=300, write_timeout=300)
+                    await remote.download_to_drive(custom_path=partial, read_timeout=300, write_timeout=300)
+                    if partial.stat().st_size != item["size"]:
+                        raise OSError("Downloaded size differs from Telegram file size")
+                    partial.replace(path)
+                finally:
+                    partial.unlink(missing_ok=True)
+            s["path"] = path
+            await edit(msg, "📂 Reading archive…\n/cancel")
+            try:
+                items = await extractor.list_archive(path, s.get("password"))
+            except extractor.PasswordRequired:
+                s["stage"] = "password"
+                s["header_protected"] = True
+                s.pop("password", None)
+                await edit(msg, "🔐 Enter the <b>Password</b>:\nPassword required or incorrect.", extract_keys(s))
+                return
+            if not items:
+                raise extractor.ExtractError("Archive contains no files")
+            s.update(items=items, selected=set(), page=0, stage="select")
+            await show_extract(s)
+    except asyncio.CancelledError:
+        extract_sessions.pop(k, None)
+        await edit(msg, "❌ Cancelled")
+        raise
+    except Exception as exc:
+        log.exception("Archive listing failed")
+        extract_sessions.pop(k, None)
+        await edit(msg, f"❌ Extraction failed: {esc(str(exc)[:400])}\nSee Help → Errors and Causes.")
+    finally:
+        tasks.pop(k, None)
+
+async def run_extract(k, s, bot, indices):
+    work = None
+    msg, item = s["msg"], s["item"]
+    try:
+        async with job_lock:
+            path = store.hit(item["unique"])
+            if path is None:
+                raise extractor.ExtractError("Cached archive expired. Send it again.")
+            items = [s["items"][i] for i in indices]
+            total = sum(x["size"] for x in items)
+            store.ensure_space(total, {path})
+            work = store.jobs / uuid.uuid4().hex
+            work.mkdir()
+            async def progress(i, n, name):
+                await edit(msg, f"📂 Extracting {i}/{n}: <b>{esc(name)}</b>\n/cancel")
+            outputs, stats = await extractor.extract_selected(path, items, work, s.get("password"), progress)
+            protected = any(x["encrypted"] for x in s["items"]) or s.get("header_protected", False)
+            caption = None
+            if caption_types.get(str(k[1]), "none") == "specs":
+                caption = "<code>" + esc(
+                    f"Archive files: {len(s['items'])}\nArchive size: {item['size']/MIB:.2f} MiB\n"
+                    f"Extracted files: {len(outputs)}\nExtracted size: {total/MIB:.2f} MiB\n"
+                    f"Password Protected: {'Yes' if protected else 'No'}\n"
+                    f"Extracting time: {stats['seconds']:.2f} s\nCPU avg: {stats['cpu']:.1f}%\n"
+                    f"RAM peak: {stats['ram']/MIB:.2f} MiB") + "</code>"
+            for i, (out, name) in enumerate(outputs, 1):
+                await edit(msg, f"📤 Uploading {i}/{len(outputs)}: <b>{esc(name)}</b>\n/cancel")
+                with out.open("rb") as f:
+                    await bot.send_document(k[0], document=f, filename=name, caption=caption,
+                        parse_mode="HTML", read_timeout=600, write_timeout=600, connect_timeout=60, pool_timeout=60)
+                out.unlink()
+            await edit(msg, f"✅ Extracted and uploaded {len(outputs)} file(s).")
+            instruction = await bot.send_message(k[0], "To delete the cached parent archive, reply to this message with /Delete.",
+                                   reply_to_message_id=item["mid"])
+            delete_files.remember_archive(bot.id, k[0], instruction.message_id, k[1], item["unique"])
+    except asyncio.CancelledError:
+        await edit(msg, "❌ Cancelled")
+        raise
+    except extractor.PasswordRequired:
+        s["stage"] = "password"
+        s.pop("password", None)
+        extract_sessions[k] = s
+        await edit(msg, "🔐 Enter the <b>Password</b>:\nPassword incorrect or archive damaged.", extract_keys(s))
+    except Exception as exc:
+        log.exception("Extraction failed")
+        await edit(msg, f"❌ Extraction failed: {esc(str(exc)[:400])}\nSee Help → Errors and Causes.")
+    finally:
+        if work: shutil.rmtree(work, ignore_errors=True)
+        if s.get("stage") != "password":
+            extract_sessions.pop(k, None)
+        tasks.pop(k, None)
+
+async def extract_callback(k, parts, q, ctx):
+    s = extract_sessions.get(k)
+    if not s or len(parts) < 3 or s["token"] != parts[1] or q.message.message_id != s["msg"].message_id:
+        return
+    action = parts[2]
+    if action == "cancel":
+        if k in tasks: tasks[k].cancel()
+        else:
+            extract_sessions.pop(k, None)
+            await edit(s["msg"], "❌ Cancelled")
+    elif k in tasks:
+        return
+    elif action == "open" and s["stage"] == "offer":
+        # An optional password can be supplied before downloading. Archive
+        # encryption cannot in general be determined from Telegram metadata.
+        await extract_password_prompt(s)
+    elif action == "password" and s["stage"] in ("password", "select"):
+        await extract_password_prompt(s)
+    elif action == "load" and s["stage"] == "password":
+        s["stage"] = "loading"
+        tasks[k] = asyncio.create_task(load_extract(k, s, ctx.bot))
+    elif s["stage"] == "select":
+        if action == "toggle" and len(parts) == 4 and parts[3].isdigit():
+            i = int(parts[3])
+            if i < len(s["items"]):
+                s["selected"].symmetric_difference_update({i})
+                await show_extract(s)
+        elif action == "page" and len(parts) == 4 and parts[3].isdigit():
+            s["page"] = min(int(parts[3]), max(0, (len(s["items"])-1)//8))
+            await show_extract(s)
+        elif action in ("all", "run"):
+            indices = list(range(len(s["items"]))) if action == "all" else sorted(s["selected"])
+            if not indices:
+                await ctx.bot.send_message(k[0], "Select at least one file.")
+                return
+            s["stage"] = "extracting"
+            tasks[k] = asyncio.create_task(run_extract(k, s, ctx.bot, indices))
+
+async def delete_archive_cmd(update, ctx):
+    if not allowed(update): return
+    msg = update.effective_message
+    parent = msg.reply_to_message
+    unique = None
+    if parent:
+        unique = delete_files.archive_for_instruction(ctx.bot.id, msg.chat_id, parent.message_id, update.effective_user.id)
+        if not unique:
+            item = archive_source(parent)
+            if item and parent.from_user and parent.from_user.id == update.effective_user.id:
+                unique = item["unique"]
+    if not unique:
+        await msg.reply_text("Reply to your archive or its /Delete instruction.")
+        return
+    async with job_lock:
+        path = store.cached(unique)
+        existed = path.exists()
+        path.unlink(missing_ok=True)
+    await msg.reply_text("🗑 Cached archive deleted." if existed else "Archive is not cached.")
+
+
 async def start(update, ctx):
     if allowed(update):
         await update.effective_message.reply_text("Send files to create an archive. /options for settings.")
@@ -247,19 +458,22 @@ async def options_cmd(update, ctx):
 
 async def help_cmd(update, ctx):
     if allowed(update):
-        await update.effective_message.reply_text("Send one or more files, then select ZIP, 7Z or UNK. UNK requires a password. RAR is a placeholder. /cancel stops a job. /options opens settings. Maximum input: 490 MiB; available disk space may impose a lower limit.")
+        await update.effective_message.reply_text("Send an archive to extract, or send files to create ZIP, 7Z or UNK. UNK requires a password. RAR is a placeholder. /cancel stops a job. /options opens settings. Maximum input: 490 MiB; available disk space may impose a lower limit.")
 
 async def cancel_cmd(update, ctx):
     if not allowed(update):
         return
     k = key(update)
+    session = extract_sessions.pop(k, None)
+    if session:
+        await edit(session["msg"], "❌ Cancelled")
     b = batches.pop(k, None)
     if b:
         await edit(b["msg"], "<u>✖️ Cancelled</u>")
     t = tasks.get(k)
     if t:
         t.cancel()
-    if not b and not t:
+    if not b and not t and not session:
         await update.effective_message.reply_text("Nothing to cancel.")
 
 async def receive(update, ctx):
@@ -293,6 +507,19 @@ async def receive(update, ctx):
         admin_actions.pop(k, None)
         await edit(panel, f"User {target} added.", users_keyboard())
         return
+    session = extract_sessions.get(k)
+    if session and session["stage"] == "password" and msg.text:
+        session["password"] = msg.text
+        try:
+            await msg.delete()
+        except TelegramError:
+            pass
+        session["stage"] = "loading"
+        tasks[k] = asyncio.create_task(load_extract(k, session, ctx.bot))
+        return
+    if session:
+        await msg.reply_text("Finish or cancel the current extraction first.")
+        return
     b = batches.get(k)
     if b and b["stage"] in ("password", "name") and msg.text:
         if b["stage"] == "password":
@@ -315,6 +542,10 @@ async def receive(update, ctx):
     size = media.file_size
     if size is None or size <= 0:
         await msg.reply_text("File size is unavailable; cannot add this file.")
+        return
+    source = archive_source(msg)
+    if source and not b:
+        await extract_offer(k, msg, source)
         return
     total = sum(x["size"] for x in b["files"]) if b else 0
     name = getattr(media, "file_name", None)
@@ -461,6 +692,9 @@ async def callback(update, ctx):
     data = q.data or ""
     parts = data.split(":")
     uid = k[1]
+    if parts[0] == "ex":
+        await extract_callback(k, parts, q, ctx)
+        return
     if parts[0] in ("fmt", "name", "pass", "stop", "remove", "reference", "next", "back", "contents"):
         b = batches.get(k)
         if not b or len(parts) < 2 or b["token"] != parts[1] or q.message.message_id != b["msg"].message_id:
@@ -559,6 +793,10 @@ async def callback(update, ctx):
             ("FORMAT", "RAR is not implemented. Select ZIP, 7Z or UNK."),
             ("ACCESS", "Your user ID is not authorized. Ask an administrator for access."),
             ("CANCELLED", "The job was cancelled by the user."),
+            ("EXTRACTION", "Archive is damaged, unsupported, or contains unsafe paths, links or duplicate names. Check the archive and try again."),
+            ("EXTRACT PASSWORD", "Encrypted archive or incorrect password. Enter the correct password; damaged archives can give the same error."),
+            ("EXTRACT DISK", "Archive and selected output must fit available managed storage. Clean Storage or select fewer files. The 490 MB compression limit does not apply to extraction."),
+            ("EXTRACT CACHE", "The cached archive expires after 60 minutes. Send the archive again if it has expired."),
             ("OTHER", "Unexpected error. Check the deployment logs for details."),
         ]
         body = "<b>Errors and Causes</b>\n\n" + "\n\n".join(
@@ -668,7 +906,7 @@ def main():
     builder = Application.builder().bot(bot).post_init(post_init).post_shutdown(post_shutdown)
     app = builder.build()
     app.add_handler(MessageHandler(filters.ALL & ~filters.UpdateType.EDITED_MESSAGE, track_incoming), group=-1)
-    for command, handler in [("start", start), ("menu", start), ("monthly", monthly_cmd), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd),
+    for command, handler in [("start", start), ("menu", start), ("monthly", monthly_cmd), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd), ("delete", delete_archive_cmd),
                              ("adduser", user_admin), ("removeuser", user_admin), ("users", user_admin)]:
         app.add_handler(CommandHandler(command, handler))
     app.add_handler(CallbackQueryHandler(callback))

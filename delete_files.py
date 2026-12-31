@@ -15,7 +15,20 @@ def init(root):
     db = sqlite3.connect(Path(root) / "message_history.sqlite3")
     db.execute("CREATE TABLE IF NOT EXISTS history (bot INTEGER, chat INTEGER, message INTEGER, PRIMARY KEY(bot,chat,message))")
     db.execute("CREATE TABLE IF NOT EXISTS incoming_history (bot INTEGER, chat INTEGER, message INTEGER, owner INTEGER NOT NULL, PRIMARY KEY(bot,chat,message))")
+    db.execute("CREATE TABLE IF NOT EXISTS archive_instructions (bot INTEGER, chat INTEGER, message INTEGER, owner INTEGER, unique_id TEXT, PRIMARY KEY(bot,chat,message))")
     db.commit()
+
+def remember_archive(bot, chat, message, owner, unique_id):
+    if db is not None:
+        db.execute("INSERT OR REPLACE INTO archive_instructions VALUES (?,?,?,?,?)", (bot, chat, message, owner, unique_id))
+        db.commit()
+
+def archive_for_instruction(bot, chat, message, owner):
+    if db is None:
+        return None
+    row = db.execute("SELECT unique_id FROM archive_instructions WHERE bot=? AND chat=? AND message=? AND owner=?",
+                     (bot, chat, message, owner)).fetchone()
+    return row[0] if row else None
 
 def record(bot, chat, mid):
     if db is not None and bot and chat and mid:
