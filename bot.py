@@ -211,7 +211,8 @@ async def show_batch(b):
     expanded = b.get("expanded", False)
     rows += [[("Collapse Contents" if expanded else "Expand Contents", f"contents:{b['token']}")]]
     if expanded:
-        rows += [[(f"✖ {file_button_label(x)}", f"remove:{b['token']}:{x['mid']}")] for x in b["files"]]
+        rows += [[("✖️", f"remove:{b['token']}:{x['mid']}"),
+                  (file_button_label(x), f"reference:{b['token']}:{x['mid']}")] for x in b["files"]]
     rows += [[("❌ Cancel", f"stop:{b['token']}")]]
     await edit(b["msg"], f"{color}{len(b['files'])} Files: <b>{total / MIB:.2f} MB</b>\n🟡Remaining: <b>{remaining / MIB:.2f} MB</b>", kb(rows))
 
@@ -457,7 +458,7 @@ async def callback(update, ctx):
     data = q.data or ""
     parts = data.split(":")
     uid = k[1]
-    if parts[0] in ("fmt", "name", "pass", "stop", "remove", "next", "back", "contents"):
+    if parts[0] in ("fmt", "name", "pass", "stop", "remove", "reference", "next", "back", "contents"):
         b = batches.get(k)
         if not b or len(parts) < 2 or b["token"] != parts[1] or q.message.message_id != b["msg"].message_id:
             return
@@ -474,6 +475,17 @@ async def callback(update, ctx):
                 await edit(b["msg"], "<u>✖️ Cancelled</u>")
             else:
                 await show_batch(b)
+        elif parts[0] == "reference" and b["stage"] == "collect":
+            item = next((x for x in b["files"] if str(x["mid"]) == parts[2]), None)
+            if item:
+                text = f"📎 {esc(item['name'])}"
+                try:
+                    await ctx.bot.send_message(
+                        chat_id=k[0], text=text, reply_to_message_id=item["mid"])
+                except TelegramError as exc:
+                    log.info("Could not reply to source file message %s: %s", item["mid"], exc)
+                    await ctx.bot.send_message(
+                        chat_id=k[0], text=f"{text}\n(Original message is unavailable.)")
         elif parts[0] == "back" and b["stage"] in ("name", "password"):
             if b["stage"] == "password":
                 b["stage"] = "name"

@@ -22,8 +22,9 @@ class BatchMenuTests(unittest.IsolatedAsyncioTestCase):
             await bot.show_batch(b)
             buttons = edit.await_args.args[2].inline_keyboard
             self.assertEqual(buttons[1][0].text, "Collapse Contents")
-            self.assertEqual(buttons[2][0].callback_data, "remove:abc:1")
-            self.assertEqual(buttons[2][0].text, "✖ first 📁 400.00 MB")
+            self.assertEqual([button.text for button in buttons[2]], ["✖️", "first 📁 400.00 MB"])
+            self.assertEqual([button.callback_data for button in buttons[2]],
+                             ["remove:abc:1", "reference:abc:1"])
 
     def test_file_labels(self):
         caption = "An amazing landscape view of the ocean"
