@@ -16,4 +16,18 @@ class BatchMenuTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("90.00 MB", edit.await_args.args[1])
             buttons = edit.await_args.args[2].inline_keyboard
             self.assertEqual([x.text for x in buttons[0]], ["ZIP", "7Z", "UNK"])
-            self.assertTrue(any(x.callback_data == "remove:abc:1" for row in buttons for x in row))
+            self.assertFalse(any(x.callback_data.startswith("remove:") for row in buttons for x in row))
+            self.assertEqual(buttons[1][0].text, "Expand Contents")
+            b["expanded"] = True
+            await bot.show_batch(b)
+            buttons = edit.await_args.args[2].inline_keyboard
+            self.assertEqual(buttons[1][0].text, "Collapse Contents")
+            self.assertEqual(buttons[2][0].callback_data, "remove:abc:1")
+            self.assertEqual(buttons[2][0].text, "✖ 📁 f... · 400.00 MB")
+
+    def test_file_labels(self):
+        for kind, icon in [("video", "🎞"), ("photo", "🖼"), ("voice", "🎙"), ("document", "📁")]:
+            self.assertEqual(bot.file_button_label({"kind": kind, "name": "example", "size": bot.MIB}),
+                             f"{icon} e... · 1.00 MB")
+        self.assertEqual(bot.file_button_label({"kind": "audio", "name": "song.mp3", "size": bot.MIB}),
+                         "🔉 song.mp3 · 1.00 MB")
