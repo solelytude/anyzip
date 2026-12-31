@@ -211,7 +211,7 @@ async def show_batch(b):
     expanded = b.get("expanded", False)
     rows += [[("Collapse Contents" if expanded else "Expand Contents", f"contents:{b['token']}")]]
     if expanded:
-        rows += [[("✖️", f"remove:{b['token']}:{x['mid']}"),
+        rows += [[("×", f"remove:{b['token']}:{x['mid']}"),
                   (file_button_label(x), f"reference:{b['token']}:{x['mid']}")] for x in b["files"]]
     rows += [[("❌ Cancel", f"stop:{b['token']}")]]
     await edit(b["msg"], f"{color}{len(b['files'])} Files: <b>{total / MIB:.2f} MB</b>\n🟡Remaining: <b>{remaining / MIB:.2f} MB</b>", kb(rows))
