@@ -306,6 +306,7 @@ async def load_extract(k, s, bot):
                 finally:
                     partial.unlink(missing_ok=True)
             s["path"] = path
+            delete_files.remember_archive(bot.id, k[0], item["mid"], k[1], item["unique"])
             await edit(msg, "📂 Reading archive…\n/cancel")
             try:
                 items = await extractor.list_archive(path, s.get("password"))
@@ -364,10 +365,10 @@ async def run_extract(k, s, bot, indices):
                     await bot.send_document(k[0], document=f, filename=name,
                         parse_mode="HTML", read_timeout=600, write_timeout=600, connect_timeout=60, pool_timeout=60)
                 out.unlink()
-            await edit(msg, f"✅ Extracted and uploaded {len(outputs)} file(s)." + ("\n\n" + caption if caption else ""))
             instruction = await bot.send_message(k[0], "/Delete",
                                    reply_to_message_id=item["mid"])
             delete_files.remember_archive(bot.id, k[0], instruction.message_id, k[1], item["unique"])
+            await edit(msg, f"✅ Extracted and uploaded {len(outputs)} file(s)." + ("\n\n" + caption if caption else ""))
     except asyncio.CancelledError:
         await edit(msg, "❌ Cancelled")
         raise
@@ -430,9 +431,15 @@ async def delete_archive_cmd(update, ctx):
             item = archive_source(parent)
             if item and parent.from_user and parent.from_user.id == update.effective_user.id:
                 unique = item["unique"]
+    if parent is None:
+        unique = delete_files.latest_archive(ctx.bot.id, msg.chat_id, update.effective_user.id)
     if not unique:
         await msg.reply_text("No cached archive identified. Reply to the archive or its /Delete message.")
         return
+    if store.hit(unique) is None:
+        await msg.reply_text("Archive is not cached or has expired.")
+        return
+    delete_files.remember_archive(ctx.bot.id, msg.chat_id, msg.message_id, update.effective_user.id, unique)
     token = uuid.uuid4().hex[:12]
     panel = await msg.reply_text("Delete this cached archive from disk?",
         reply_markup=kb([[("Yes", f"delarc:{token}:yes"), ("No", f"delarc:{token}:no")]]))

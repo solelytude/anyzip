@@ -30,6 +30,13 @@ def archive_for_instruction(bot, chat, message, owner):
                      (bot, chat, message, owner)).fetchone()
     return row[0] if row else None
 
+def latest_archive(bot, chat, owner):
+    if db is None:
+        return None
+    row = db.execute("SELECT unique_id FROM archive_instructions WHERE bot=? AND chat=? AND owner=? ORDER BY rowid DESC LIMIT 1",
+                     (bot, chat, owner)).fetchone()
+    return row[0] if row else None
+
 def record(bot, chat, mid):
     if db is not None and bot and chat and mid:
         db.execute("INSERT OR IGNORE INTO history VALUES (?,?,?)", (bot, chat, mid))
