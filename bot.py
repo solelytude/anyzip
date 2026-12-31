@@ -364,6 +364,13 @@ async def edited_media(update, ctx):
                 await show_batch(b)
             return
 
+async def track_incoming(update, ctx):
+    # Run before command and media handlers, including /options itself.
+    # Callback messages are bot-authored and already tracked by TrackingBot.
+    if update.callback_query or not update.message or not allowed(update):
+        return
+    delete_files.observe_incoming(ctx.bot, update.message, update.effective_user.id)
+
 async def callback(update, ctx):
     q = update.callback_query
     await q.answer()
@@ -461,14 +468,18 @@ async def callback(update, ctx):
                 store.clean_all()
             await edit(q.message, "Storage cleaned.\n" + storage_report(), kb([[("Clean", "clean:yes"), ("⬅ Back", "opt:back")]]))
     elif data == "opt:delete":
-        await edit(q.message, "Delete Files — select the number of recent bot messages:",
+        await edit(q.message, "Delete Files — select the number of recent messages:",
                    kb([[("10", "delete:10"), ("24", "delete:24")],
                        [("50", "delete:50"), ("100", "delete:100")], [("⬅ Back", "opt:back")]]))
     elif parts[0] == "delete" and len(parts) == 2 and parts[1] in ("10", "24", "50", "100"):
+        if update.effective_chat.type != "private":
+            await edit(q.message, "Delete Files is available in private chats only.", back())
+            return
         delete_files.observe(ctx.bot, q.message)
-        ok, failed = await delete_files.delete_recent(ctx.bot, k[0], int(parts[1]), q.message.message_id)
-        await edit(q.message, f"Deleted {ok} bot message(s). Could not delete {failed}; Telegram may restrict older messages.",
-                   kb([[("⬅ Back", "opt:back")]]))
+        ok, failed = await delete_files.delete_recent(ctx.bot, k[0], int(parts[1]), q.message.message_id, owner=uid)
+        await edit(q.message, f"Deleted {ok} message(s). Could not delete {failed}; Telegram may restrict older messages.",
+                   kb([[("10", "delete:10"), ("24", "delete:24")],
+                       [("50", "delete:50"), ("100", "delete:100")], [("⬅ Back", "opt:back")]]))
     elif data == "opt:users" and uid in admins:
         admin_actions.pop(k, None)
         await edit(q.message, "User management", users_keyboard())
@@ -550,6 +561,7 @@ def main():
         bot = delete_files.TrackingBot(token=token)
     builder = Application.builder().bot(bot).post_init(post_init).post_shutdown(post_shutdown)
     app = builder.build()
+    app.add_handler(MessageHandler(filters.ALL & ~filters.UpdateType.EDITED_MESSAGE, track_incoming), group=-1)
     for command, handler in [("start", start), ("menu", start), ("monthly", monthly_cmd), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd),
                              ("adduser", user_admin), ("removeuser", user_admin), ("users", user_admin)]:
         app.add_handler(CommandHandler(command, handler))
