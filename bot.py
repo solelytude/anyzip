@@ -183,6 +183,17 @@ async def receive(update, ctx):
     if k in tasks:
         await msg.reply_text("A job is running. Use /cancel to stop it.")
         return
+    if k in admin_actions and update.effective_user.id in admins and msg.text:
+        panel = admin_actions[k]
+        if not msg.text.strip().isdigit() or int(msg.text.strip()) <= 0:
+            await msg.reply_text("Send a numeric Telegram user ID.")
+            return
+        target = int(msg.text.strip())
+        users.add(target)
+        save_users()
+        admin_actions.pop(k, None)
+        await edit(panel, f"User {target} added.", users_keyboard())
+        return
     b = batches.get(k)
     if b and b["stage"] in ("password", "name") and msg.text:
         if b["stage"] == "password":
@@ -415,11 +426,45 @@ async def callback(update, ctx):
                 store.clean_all()
             await edit(q.message, "Storage cleaned.\n" + storage_report(), kb([[("Clean", "clean:yes"), ("⬅ Back", "opt:back")]]))
     elif data == "opt:delete":
-        await edit(q.message, "Delete recent bot messages?", kb([[("10", "delete:10"), ("24", "delete:24"), ("50", "delete:50"), ("100", "delete:100")], [("⬅ Back", "opt:back")]]))
-    elif parts[0] == "delete":
-        await edit(q.message, "Delete Files is unavailable until message tracking is enabled.", back())
+        await edit(q.message, "Delete Files — select the number of recent bot messages:",
+                   kb([[("10", "delete:10"), ("24", "delete:24")],
+                       [("50", "delete:50"), ("100", "delete:100")], [("⬅ Back", "opt:back")]]))
+    elif parts[0] == "delete" and len(parts) == 2 and parts[1] in ("10", "24", "50", "100"):
+        delete_files.observe(ctx.bot, q.message)
+        ok, failed = await delete_files.delete_recent(ctx.bot, k[0], int(parts[1]), q.message.message_id)
+        await edit(q.message, f"Deleted {ok} bot message(s). Could not delete {failed}; Telegram may restrict older messages.",
+                   kb([[("⬅ Back", "opt:back")]]))
     elif data == "opt:users" and uid in admins:
-        await edit(q.message, "Manage Users: send /adduser ID or /removeuser ID. /users lists authorized users.", back())
+        admin_actions.pop(k, None)
+        await edit(q.message, "User management", users_keyboard())
+    elif parts[0] == "users" and uid in admins and len(parts) >= 2:
+        action = parts[1]
+        if action == "panel_back":
+            admin_actions.pop(k, None)
+            await edit(q.message, "AnyZip Options", options(uid))
+        elif action == "panel":
+            admin_actions.pop(k, None)
+            await edit(q.message, "User management", users_keyboard())
+        elif action == "list":
+            admin_actions.pop(k, None)
+            body = "Authorized users:\n" + "\n".join(
+                f"{u}{' (admin)' if u in admins else ''}" for u in sorted(users | admins))
+            await edit(q.message, esc(body[:4000]), users_keyboard())
+        elif action == "add":
+            admin_actions[k] = q.message
+            await edit(q.message, "Send the numeric Telegram user ID to add.",
+                       kb([[("⬅ Back", "users:panel")]]))
+        elif action == "remove":
+            admin_actions.pop(k, None)
+            notice = ""
+            if len(parts) == 3 and parts[2].isdigit():
+                target = int(parts[2])
+                if target not in admins and target in users:
+                    users.remove(target)
+                    save_users()
+                    notice = f"User {target} removed.\n\n"
+            await edit(q.message, notice + ("Select a user ID to remove:" if users - admins else "No removable users."),
+                       removable_keyboard())
 
 async def user_admin(update, ctx):
     if update.effective_user.id not in admins:
@@ -458,15 +503,17 @@ async def post_shutdown(app):
 
 def main():
     token = os.getenv("TELEGRAM_BOT_TOKEN") or os.environ["BOT_TOKEN"]
-    builder = Application.builder().token(token).post_init(post_init).post_shutdown(post_shutdown)
+    delete_files.init(ROOT)
     base = os.getenv("TELEGRAM_BOT_API_BASE_URL")
     if base:
         base = base.rstrip("/")
-        builder = builder.base_url(base + "/bot").base_file_url(base + "/file/bot").local_mode(True)
+        bot = delete_files.TrackingBot(token=token, base_url=base + "/bot", base_file_url=base + "/file/bot", local_mode=True)
     elif os.getenv("BOT_API_BASE_URL"):
-        builder = builder.base_url(os.environ["BOT_API_BASE_URL"]).base_file_url(os.environ["BOT_API_FILE_URL"])
-        if os.getenv("BOT_API_LOCAL", "").lower() == "true":
-            builder = builder.local_mode(True)
+        bot = delete_files.TrackingBot(token=token, base_url=os.environ["BOT_API_BASE_URL"],
+            base_file_url=os.environ["BOT_API_FILE_URL"], local_mode=os.getenv("BOT_API_LOCAL", "").lower() == "true")
+    else:
+        bot = delete_files.TrackingBot(token=token)
+    builder = Application.builder().bot(bot).post_init(post_init).post_shutdown(post_shutdown)
     app = builder.build()
     for command, handler in [("start", start), ("menu", start), ("monthly", monthly_cmd), ("options", options_cmd), ("help", help_cmd), ("cancel", cancel_cmd),
                              ("adduser", user_admin), ("removeuser", user_admin), ("users", user_admin)]:
