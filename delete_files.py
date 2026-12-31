@@ -41,6 +41,12 @@ def observe(bot, message):
     if sender and sender.id == bot.id:
         record(bot.id, message.chat_id, message.message_id)
 
+def observe(bot, message):
+    """Recover the active menu if it predates tracking."""
+    sender = getattr(message, "from_user", None)
+    if sender and sender.id == bot.id:
+        record(bot.id, message.chat_id, message.message_id)
+
 def observe_incoming(bot, message, owner):
     """Track authorized incoming messages before command/media handlers run."""
     if db is None or not owner or not message or not message.chat_id or not message.message_id:
