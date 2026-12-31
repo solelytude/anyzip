@@ -124,12 +124,40 @@ def esc(s):
     import html
     return html.escape(str(s))
 
+def file_button_label(item):
+    kind = item.get("kind", "document")
+    icon = {"video": "🎞", "photo": "🖼", "voice": "🎙", "audio": "🔉"}.get(kind, "📁")
+    name = item["name"]
+    display = name if kind == "audio" else name[:1] + "..."
+    return f"{icon} {display} · {item['size'] / MIB:.2f} MB"
+
+def media_kind(msg, media):
+    if msg.voice:
+        return "voice"
+    if msg.video or msg.video_note or msg.animation:
+        return "video"
+    if msg.photo:
+        return "photo"
+    if msg.audio:
+        return "audio"
+    mime = (getattr(media, "mime_type", None) or "").lower()
+    if mime.startswith("video/"):
+        return "video"
+    if mime.startswith("image/"):
+        return "photo"
+    if mime.startswith("audio/"):
+        return "audio"
+    return "document"
+
 async def show_batch(b):
     total = sum(x["size"] for x in b["files"])
     color = "🔴" if total > MAX_INPUT else "🟢"
     remaining = max(0, MAX_INPUT - total)
     rows = [[("ZIP", f"fmt:{b['token']}:zip"), ("7Z", f"fmt:{b['token']}:7z"), ("UNK", f"fmt:{b['token']}:unk")]]
-    rows += [[(f"✖ {x['name'][:35]}", f"remove:{b['token']}:{x['mid']}")] for x in b["files"]]
+    expanded = b.get("expanded", False)
+    rows += [[("Collapse Contents" if expanded else "Expand Contents", f"contents:{b['token']}")]]
+    if expanded:
+        rows += [[(f"✖ {file_button_label(x)}", f"remove:{b['token']}:{x['mid']}")] for x in b["files"]]
     rows += [[("❌ Cancel", f"stop:{b['token']}")]]
     await edit(b["msg"], f"{color}{len(b['files'])} Files: <b>{total / MIB:.2f} MB</b>\n🟡Remaining: <b>{remaining / MIB:.2f} MB</b>", kb(rows))
 
@@ -219,7 +247,7 @@ async def receive(update, ctx):
     if not name:
         suffix = ".jpg" if msg.photo else ".ogg" if msg.voice else ".mp3" if msg.audio else ".mp4" if (msg.video or msg.video_note or msg.animation) else ".bin"
         name = f"file_{msg.message_id}{suffix}"
-    item = dict(id=media.file_id, unique=media.file_unique_id, size=size, name=safe_name(name), mid=msg.message_id)
+    item = dict(id=media.file_id, unique=media.file_unique_id, size=size, name=safe_name(name), mid=msg.message_id, kind=media_kind(msg, media))
     if b and b["stage"] != "collect":
         await msg.reply_text("Finish or cancel the current selection first.")
         return
@@ -326,7 +354,7 @@ async def edited_media(update, ctx):
         if item["mid"] == msg.message_id:
             media = msg.document or msg.video or msg.audio or msg.voice or msg.video_note or msg.animation or (msg.photo[-1] if msg.photo else None)
             if media and media.file_size:
-                item.update(id=media.file_id, unique=media.file_unique_id, size=media.file_size)
+                item.update(id=media.file_id, unique=media.file_unique_id, size=media.file_size, kind=media_kind(msg, media))
                 if getattr(media, "file_name", None):
                     item["name"] = safe_name(media.file_name)
                 await show_batch(b)
@@ -341,13 +369,16 @@ async def callback(update, ctx):
     data = q.data or ""
     parts = data.split(":")
     uid = k[1]
-    if parts[0] in ("fmt", "name", "pass", "stop", "remove", "next", "back"):
+    if parts[0] in ("fmt", "name", "pass", "stop", "remove", "next", "back", "contents"):
         b = batches.get(k)
         if not b or len(parts) < 2 or b["token"] != parts[1] or q.message.message_id != b["msg"].message_id:
             return
         if parts[0] == "stop":
             batches.pop(k, None)
             await edit(b["msg"], "<u>✖️ Cancelled</u>")
+        elif parts[0] == "contents" and b["stage"] == "collect":
+            b["expanded"] = not b.get("expanded", False)
+            await show_batch(b)
         elif parts[0] == "remove" and b["stage"] == "collect":
             b["files"] = [x for x in b["files"] if str(x["mid"]) != parts[2]]
             if not b["files"]:
