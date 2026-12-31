@@ -3,6 +3,8 @@ import json
 import logging
 import os
 import shutil
+import secrets
+import re
 import uuid
 from pathlib import Path
 
@@ -68,6 +70,43 @@ def monthly_report():
     return (f"Monthly — {month_key()} (UTC)\nArchives: {m.get('jobs', 0)}\n"
             f"Files: {m.get('files', 0)}\nOriginal: {m.get('original', 0) / MIB:.2f} MiB\n"
             f"Output: {m.get('output', 0) / MIB:.2f} MiB")
+
+# UNK preferences are per user and persist across restarts.
+unk_file = ROOT / "unk_settings.json"
+try:
+    unk_settings = json.loads(unk_file.read_text())
+except FileNotFoundError:
+    unk_settings = {}
+unk_actions = {}
+
+def unk_options(uid):
+    saved = unk_settings.get(str(uid), {})
+    return {"name": saved.get("name", "plans"), "ext": saved.get("ext", "cad")}
+
+def save_unk(uid, field, value):
+    unk_settings.setdefault(str(uid), {})[field] = value
+    ROOT.mkdir(parents=True, exist_ok=True)
+    tmp = unk_file.with_suffix(".tmp")
+    tmp.write_text(json.dumps(unk_settings))
+    tmp.replace(unk_file)
+
+def unk_keyboard():
+    return kb([[("Default Name", "unk:name"), ("Default EXT", "unk:ext")],
+               [("⬅ Back", "opt:back")]])
+
+def unk_panel(uid):
+    settings = unk_options(uid)
+    return (f"UNK Mode\nDefault Name: <b>{esc(settings['name'])}</b>\n"
+            f"Default EXT: <b>{esc(settings['ext'])}</b>")
+
+def unk_default(uid):
+    settings = unk_options(uid)
+    return f"{settings['name']}{secrets.randbelow(100):02d}.{settings['ext']}"
+
+def unk_filename(name, ext):
+    name = safe_name(name)
+    suffix = "." + ext
+    return name if name.lower().endswith(suffix.lower()) else name + suffix
 
 admin_actions = {}
 batches = {}
@@ -166,14 +205,15 @@ async def show_batch(b):
     await edit(b["msg"], f"{color}{len(b['files'])} Files: <b>{total / MIB:.2f} MB</b>\n🟡Remaining: <b>{remaining / MIB:.2f} MB</b>", kb(rows))
 
 async def show_name(b):
-    default = (Path(b["files"][0]["name"]).stem or "archive") + "." + b["format"]
+    default = b["default_name"] if b["format"] == "unk" else (Path(b["files"][0]["name"]).stem or "archive") + "." + b["format"]
     selected = f"\nSelected: <b>{esc(b['name'])}</b>" if b.get("name") else ""
     await edit(b["msg"], f"📝 Send the archive name, or use <u><b>{esc(default)}</b></u>" + selected,
                kb([[("❌ Cancel", f"stop:{b['token']}"), ("◀️ Back", f"back:{b['token']}"), ("▶️ Next", f"next:{b['token']}")]]))
 
 async def show_password(b):
     selected = "\nPassword entered." if b.get("password") else ""
-    await edit(b["msg"], "🔒 Send a password, or <b>compress</b> without password." + selected,
+    prompt = "🔒 Send a password (required for UNK)." if b.get("format") == "unk" else "🔒 Send a password, or <b>compress</b> without password."
+    await edit(b["msg"], prompt + selected,
                kb([[("❌ Cancel", f"stop:{b['token']}"), ("◀️ Back", f"back:{b['token']}"), ("📦 Compress", f"pass:{b['token']}:go")]]))
 
 async def start(update, ctx):
@@ -192,7 +232,7 @@ async def options_cmd(update, ctx):
 
 async def help_cmd(update, ctx):
     if allowed(update):
-        await update.effective_message.reply_text("Send one or more files, then select ZIP or 7Z. RAR and UNK are placeholders. /cancel stops a job. /options opens settings. Maximum input: 490 MiB; available disk space may impose a lower limit.")
+        await update.effective_message.reply_text("Send one or more files, then select ZIP, 7Z or UNK. UNK requires a password. RAR is a placeholder. /cancel stops a job. /options opens settings. Maximum input: 490 MiB; available disk space may impose a lower limit.")
 
 async def cancel_cmd(update, ctx):
     if not allowed(update):
@@ -215,6 +255,18 @@ async def receive(update, ctx):
     if k in tasks:
         await msg.reply_text("A job is running. Use /cancel to stop it.")
         return
+    if k in unk_actions and msg.text:
+        panel, field = unk_actions[k]
+        value = msg.text.strip()
+        valid = (bool(re.fullmatch(r"[A-Za-z0-9]{1,16}", value)) if field == "ext"
+                 else bool(value) and value == safe_name(value) and len(value) <= 150)
+        if not valid:
+            await msg.reply_text("Send 1–16 letters or digits for the extension." if field == "ext" else "Send a valid filename (up to 150 characters).")
+            return
+        save_unk(k[1], field, value)
+        unk_actions.pop(k, None)
+        await edit(panel, unk_panel(k[1]), unk_keyboard())
+        return
     if k in admin_actions and update.effective_user.id in admins and msg.text:
         panel = admin_actions[k]
         if not msg.text.strip().isdigit() or int(msg.text.strip()) <= 0:
@@ -229,6 +281,9 @@ async def receive(update, ctx):
     b = batches.get(k)
     if b and b["stage"] in ("password", "name") and msg.text:
         if b["stage"] == "password":
+            if not msg.text.strip():
+                await msg.reply_text("Send a non-empty password.")
+                return
             b["password"] = msg.text
             try:
                 await msg.delete()
@@ -295,14 +350,26 @@ async def run_job(k, b, bot):
                         partial.unlink(missing_ok=True)
                 protected.add(p)
                 paths.append((p, item["name"]))
-            name = safe_name(b["name"])
-            ext = "." + b.get("format", "zip")
-            if not name.lower().endswith(ext):
-                name += ext
-            out = work / name
+            if b.get("format") == "unk":
+                if not b.get("password") or not b["password"].strip():
+                    raise ValueError("A password is required for UNK")
+                name = unk_filename(b["name"], b["unk_ext"])
+                archive_format = "7z"
+                out = work / "private.7z"
+            else:
+                name = safe_name(b["name"])
+                ext = "." + b.get("format", "zip")
+                if not name.lower().endswith(ext):
+                    name += ext
+                archive_format = b.get("format", "zip")
+                out = work / name
             async def progress(n):
                 await edit(msg, f"🗜 <i>Compressing</i> {len(items)} Files <b>{n}%</b>\n/cancel")
-            stats = await make_archive(paths, out, total, progress, b.get("format", "zip"), b.get("password"))
+            stats = await make_archive(paths, out, total, progress, archive_format, b.get("password"))
+            if b.get("format") == "unk":
+                final = work / name
+                out.replace(final)
+                out = final
             caption = None
             if caption_types.get(str(k[1]), "none") == "specs":
                 size = out.stat().st_size
@@ -405,22 +472,29 @@ async def callback(update, ctx):
                 b["stage"] = "collect"
                 await show_batch(b)
         elif parts[0] == "fmt" and b["stage"] == "collect":
-            if parts[2] not in ("zip", "7z"):
+            if parts[2] not in ("zip", "7z", "unk"):
                 await q.answer("Not implemented yet.", show_alert=True)
                 return
             if sum(x["size"] for x in b["files"]) > MAX_INPUT:
                 await ctx.bot.send_message(k[0], "Reduce the batch to 490 MB or less before compressing.")
                 return
             b["format"] = parts[2]
+            b.pop("password", None)
+            if b["format"] == "unk":
+                b["unk_ext"] = unk_options(uid)["ext"]
+                b["default_name"] = unk_default(uid)
             b["stage"] = "name"
             b["name"] = None
             await show_name(b)
         elif parts[0] == "next" and b["stage"] == "name":
             if not b.get("name"):
-                b["name"] = Path(b["files"][0]["name"]).stem or "archive"
+                b["name"] = b["default_name"] if b["format"] == "unk" else (Path(b["files"][0]["name"]).stem or "archive")
             b["stage"] = "password"
             await show_password(b)
         elif parts[0] == "pass" and b["stage"] == "password":
+            if b["format"] == "unk" and not b.get("password"):
+                await ctx.bot.send_message(k[0], "A password is required for UNK.")
+                return
             batches.pop(k, None)
             tasks[k] = asyncio.create_task(run_job(k, b, ctx.bot))
         return
@@ -435,11 +509,18 @@ async def callback(update, ctx):
         save_captions()
         await edit(q.message, "Caption Type: " + ("No Caption" if parts[1] == "none" else "File Specs"), kb([[("⬅ Back", "opt:back")]]))
     elif data == "opt:back":
+        unk_actions.pop(k, None)
         await edit(q.message, "AnyZip Options", options(uid))
     elif data == "opt:close":
         await edit(q.message, "Closed.")
     elif data == "opt:unk":
-        await edit(q.message, "UNK Mode — not implemented yet.", back())
+        unk_actions.pop(k, None)
+        await edit(q.message, unk_panel(uid), unk_keyboard())
+    elif data in ("unk:name", "unk:ext"):
+        field = data.split(":")[1]
+        unk_actions[k] = (q.message, field)
+        await edit(q.message, "Send the default archive name." if field == "name" else "Send the default extension (letters and digits only, without a dot).",
+                   kb([[("⬅ Back", "opt:unk")]]))
     elif data == "opt:help":
         await edit(q.message, "Help", kb([[("Errors and Causes", "opt:errors")], [("⬅ Back", "opt:back")]]))
     elif data == "opt:errors":
@@ -450,7 +531,7 @@ async def callback(update, ctx):
             ("PASSWORD", "Invalid or unsupported password settings. Retry with a different password."),
             ("UPLOAD", "Telegram rejected the output or the connection timed out. Retry later."),
             ("SIZE", "The batch exceeds 490 MB. Remove files or split it into smaller batches."),
-            ("FORMAT", "RAR and UNK are not implemented. Select ZIP or 7Z."),
+            ("FORMAT", "RAR is not implemented. Select ZIP, 7Z or UNK."),
             ("ACCESS", "Your user ID is not authorized. Ask an administrator for access."),
             ("CANCELLED", "The job was cancelled by the user."),
             ("OTHER", "Unexpected error. Check the deployment logs for details."),
