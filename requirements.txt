@@ -1,2 +1,4 @@
 python-telegram-bot==21.11.1
 psutil==7.0.0
+rarfile==4.2
+pycryptodome==3.21.0
