@@ -23,11 +23,16 @@ class BatchMenuTests(unittest.IsolatedAsyncioTestCase):
             buttons = edit.await_args.args[2].inline_keyboard
             self.assertEqual(buttons[1][0].text, "Collapse Contents")
             self.assertEqual(buttons[2][0].callback_data, "remove:abc:1")
-            self.assertEqual(buttons[2][0].text, "✖ 📁 f... · 400.00 MB")
+            self.assertEqual(buttons[2][0].text, "✖ first 📁 400.00 MB")
 
     def test_file_labels(self):
+        caption = "An amazing landscape view of the ocean"
         for kind, icon in [("video", "🎞"), ("photo", "🖼"), ("voice", "🎙"), ("document", "📁")]:
+            self.assertEqual(bot.file_button_label({"kind": kind, "name": "example", "caption": caption, "size": 54 * bot.MIB}),
+                             f"An amazing landscape... {icon} 54.00 MB")
+            self.assertEqual(bot.file_button_label({"kind": kind, "name": "example", "caption": "Hi", "size": bot.MIB}),
+                             f"Hi {icon} 1.00 MB")
             self.assertEqual(bot.file_button_label({"kind": kind, "name": "example", "size": bot.MIB}),
-                             f"{icon} e... · 1.00 MB")
-        self.assertEqual(bot.file_button_label({"kind": "audio", "name": "song.mp3", "size": bot.MIB}),
-                         "🔉 song.mp3 · 1.00 MB")
+                             f"example {icon} 1.00 MB")
+        self.assertEqual(bot.file_button_label({"kind": "audio", "name": "song.mp3", "caption": caption, "size": bot.MIB}),
+                         "song.mp3 🔉 1.00 MB")

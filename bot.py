@@ -127,9 +127,13 @@ def esc(s):
 def file_button_label(item):
     kind = item.get("kind", "document")
     icon = {"video": "🎞", "photo": "🖼", "voice": "🎙", "audio": "🔉"}.get(kind, "📁")
-    name = item["name"]
-    display = name if kind == "audio" else name[:1] + "..."
-    return f"{icon} {display} · {item['size'] / MIB:.2f} MB"
+    if kind == "audio":
+        display = item["name"]
+    else:
+        # Telegram captions are optional; use the filename when absent.
+        caption = " ".join((item.get("caption") or item["name"]).split())
+        display = caption[:20] + ("..." if len(caption) > 20 else "")
+    return f"{display} {icon} {item['size'] / MIB:.2f} MB"
 
 def media_kind(msg, media):
     if msg.voice:
@@ -247,7 +251,7 @@ async def receive(update, ctx):
     if not name:
         suffix = ".jpg" if msg.photo else ".ogg" if msg.voice else ".mp3" if msg.audio else ".mp4" if (msg.video or msg.video_note or msg.animation) else ".bin"
         name = f"file_{msg.message_id}{suffix}"
-    item = dict(id=media.file_id, unique=media.file_unique_id, size=size, name=safe_name(name), mid=msg.message_id, kind=media_kind(msg, media))
+    item = dict(id=media.file_id, unique=media.file_unique_id, size=size, name=safe_name(name), mid=msg.message_id, kind=media_kind(msg, media), caption=msg.caption or "")
     if b and b["stage"] != "collect":
         await msg.reply_text("Finish or cancel the current selection first.")
         return
@@ -354,7 +358,7 @@ async def edited_media(update, ctx):
         if item["mid"] == msg.message_id:
             media = msg.document or msg.video or msg.audio or msg.voice or msg.video_note or msg.animation or (msg.photo[-1] if msg.photo else None)
             if media and media.file_size:
-                item.update(id=media.file_id, unique=media.file_unique_id, size=media.file_size, kind=media_kind(msg, media))
+                item.update(id=media.file_id, unique=media.file_unique_id, size=media.file_size, kind=media_kind(msg, media), caption=msg.caption or "")
                 if getattr(media, "file_name", None):
                     item["name"] = safe_name(media.file_name)
                 await show_batch(b)
