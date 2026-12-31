@@ -10,6 +10,7 @@ from telegram import InlineKeyboardButton as B, InlineKeyboardMarkup as K, Updat
 from telegram.error import TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, MessageHandler, filters
 
+import delete_files
 from archive import make_archive
 from storage import Storage, MAX_INPUT, MIB, safe_name
 
@@ -68,6 +69,7 @@ def monthly_report():
             f"Files: {m.get('files', 0)}\nOriginal: {m.get('original', 0) / MIB:.2f} MiB\n"
             f"Output: {m.get('output', 0) / MIB:.2f} MiB")
 
+admin_actions = {}
 batches = {}
 tasks = {}
 job_lock = asyncio.Lock()
@@ -96,6 +98,14 @@ def options(uid):
         rows.append([("Manage Users", "opt:users")])
     rows.append([("❌ Close", "opt:close")])
     return kb(rows)
+
+def users_keyboard():
+    return kb([[("➕ Add Users", "users:add"), ("❌ Remove Users", "users:remove")],
+               [("🗒 Users List", "users:list")], [("⬅ Back", "users:panel_back")]])
+
+def removable_keyboard():
+    return kb([[(str(uid), f"users:remove:{uid}")] for uid in sorted(users - admins)]
+              + [[("⬅ Back", "users:panel")]])
 
 def back():
     return kb([[("⬅ Back", "opt:back")]])
@@ -258,7 +268,7 @@ async def run_job(k, b, bot):
                            f"Files: {len(items)}\nCompressing time: {stats['seconds']:.2f} s\n"
                            f"CPU avg: {stats['cpu']:.1f}%\nRAM peak: {stats['ram'] / MIB:.2f} MiB\n"
                            f"Password Protected: {'Yes' if b.get('password') else 'No'}")
-                caption = "<pre>" + esc(caption) + "</pre>"
+                caption = "<code>" + esc(caption) + "</code>"
             await edit(msg, f"📤 <i>Uploading</i> <b>{esc(name)}</b>\n/cancel")
             with out.open("rb") as f:
                 await bot.send_document(k[0], document=f, filename=name, caption=caption, parse_mode="HTML", read_timeout=600, write_timeout=600,
@@ -282,16 +292,15 @@ async def run_job(k, b, bot):
 def storage_report():
     def size(folder):
         return sum(p.stat().st_size for p in folder.rglob("*") if p.is_file()) if folder.exists() else 0
-    cache = size(store.cache)
-    jobs = size(store.jobs)
+    cache, jobs = size(store.cache), size(store.jobs)
     system = sum(p.stat().st_size for p in ROOT.iterdir() if p.is_file())
-    disk = shutil.disk_usage(ROOT)
+    from storage import CACHE_BUDGET
+    used = cache + jobs + system
     return (f"Storage\nSystem/settings: {system / MIB:.2f} MiB\n"
-            f"Uploaded/cached files: {cache / MIB:.2f} MiB\n"
-            f"Temporary jobs: {jobs / MIB:.2f} MiB\n"
-            f"Disk used: {disk.used / MIB:.2f} MiB / {disk.total / MIB:.2f} MiB\n"
-            f"Disk free: {disk.free / MIB:.2f} MiB\n"
-            f"Other disk usage: {max(0, disk.used - system - cache - jobs) / MIB:.2f} MiB")
+            f"Cached files: {cache / MIB:.2f} MiB\nTemporary jobs: {jobs / MIB:.2f} MiB\n"
+            f"Managed usage: {used / MIB:.2f} MiB / {CACHE_BUDGET / MIB:.0f} MiB "
+            f"({100 * used / max(1, CACHE_BUDGET):.1f}%)\n"
+            f"Remaining: {max(0, CACHE_BUDGET - used) / MIB:.2f} MiB")
 
 async def edited_media(update, ctx):
     # Telegram does not send ordinary message-deletion updates to bots.
@@ -381,7 +390,21 @@ async def callback(update, ctx):
     elif data == "opt:help":
         await edit(q.message, "Help", kb([[("Errors and Causes", "opt:errors")], [("⬅ Back", "opt:back")]]))
     elif data == "opt:errors":
-        await edit(q.message, "Errors and Causes\n\nDISK: Insufficient free disk space. Clean Storage or reduce the batch.\nDOWNLOAD: Telegram file unavailable or download limit exceeded.\nUPLOAD: Telegram or network rejected the archive.\nOTHER: Retry and check deployment logs.", kb([[("⬅ Back", "opt:help")]]))
+        errors = [
+            ("DOWNLOAD", "Telegram file unavailable, expired or network interrupted. Resend the source and retry."),
+            ("DISK", "Managed storage is full. Clean Storage or reduce the batch size."),
+            ("ARCHIVE", "A file could not be read or compressed. Check the source and try again."),
+            ("PASSWORD", "Invalid or unsupported password settings. Retry with a different password."),
+            ("UPLOAD", "Telegram rejected the output or the connection timed out. Retry later."),
+            ("SIZE", "The batch exceeds 490 MB. Remove files or split it into smaller batches."),
+            ("FORMAT", "RAR and UNK are not implemented. Select ZIP or 7Z."),
+            ("ACCESS", "Your user ID is not authorized. Ask an administrator for access."),
+            ("CANCELLED", "The job was cancelled by the user."),
+            ("OTHER", "Unexpected error. Check the deployment logs for details."),
+        ]
+        body = "<b>Errors and Causes</b>\n\n" + "\n\n".join(
+            f"• <b>{esc(title)}</b>\n{esc(cause)}" for title, cause in errors)
+        await edit(q.message, body, kb([[("⬅ Back", "opt:help")]]))
     elif data == "opt:clean":
         await edit(q.message, storage_report(), kb([[("Clean", "clean:yes"), ("⬅ Back", "opt:back")]]))
     elif data == "clean:yes":
