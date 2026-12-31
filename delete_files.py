@@ -4,7 +4,7 @@ import logging
 import sqlite3
 from pathlib import Path
 from telegram.ext import ExtBot
-from telegram.error import TelegramError, RetryAfter
+from telegram.error import TelegramError, RetryAfter, BadRequest
 
 log = logging.getLogger(__name__)
 db = None
@@ -14,6 +14,7 @@ def init(root):
     Path(root).mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(Path(root) / "message_history.sqlite3")
     db.execute("CREATE TABLE IF NOT EXISTS history (bot INTEGER, chat INTEGER, message INTEGER, PRIMARY KEY(bot,chat,message))")
+    db.execute("CREATE TABLE IF NOT EXISTS incoming_history (bot INTEGER, chat INTEGER, message INTEGER, owner INTEGER NOT NULL, PRIMARY KEY(bot,chat,message))")
     db.commit()
 
 def record(bot, chat, mid):
@@ -40,19 +41,44 @@ def observe(bot, message):
     if sender and sender.id == bot.id:
         record(bot.id, message.chat_id, message.message_id)
 
-async def delete_recent(bot, chat, limit, exclude):
+def observe_incoming(bot, message, owner):
+    """Track authorized incoming messages before command/media handlers run."""
+    if db is None or not owner or not message or not message.chat_id or not message.message_id:
+        return
+    sender = getattr(message, "from_user", None)
+    if not sender or sender.id != owner or sender.id == bot.id:
+        return
+    db.execute("INSERT OR IGNORE INTO incoming_history VALUES (?,?,?,?)",
+               (bot.id, message.chat_id, message.message_id, owner))
+    db.commit()
+
+def forget(bot, chat, mid):
+    if db is not None:
+        db.execute("DELETE FROM history WHERE bot=? AND chat=? AND message=?", (bot, chat, mid))
+        db.execute("DELETE FROM incoming_history WHERE bot=? AND chat=? AND message=?", (bot, chat, mid))
+        db.commit()
+
+async def delete_recent(bot, chat, limit, exclude, owner=None):
     if limit not in (10, 24, 50, 100) or db is None:
         return 0, 0
-    rows = db.execute("SELECT message FROM history WHERE bot=? AND chat=? AND message!=? ORDER BY message DESC LIMIT ?",
-                      (bot.id, chat, exclude, limit)).fetchall()
+    # Incoming messages are included only for the requesting user. In private
+    # chats the bot's outgoing history belongs to that same conversation.
+    if owner is None:
+        rows = db.execute("SELECT message FROM history WHERE bot=? AND chat=? AND message!=? ORDER BY message DESC LIMIT ?",
+                          (bot.id, chat, exclude, limit)).fetchall()
+    else:
+        rows = db.execute("""SELECT message FROM (
+            SELECT message FROM history WHERE bot=? AND chat=?
+            UNION SELECT message FROM incoming_history WHERE bot=? AND chat=? AND owner=?
+            ) WHERE message!=? ORDER BY message DESC LIMIT ?""",
+            (bot.id, chat, bot.id, chat, owner, exclude, limit)).fetchall()
     ok = failed = 0
     for (mid,) in rows:
         for attempt in range(3):
             try:
                 accepted = await bot.delete_message(chat_id=chat, message_id=mid)
                 if accepted:
-                    db.execute("DELETE FROM history WHERE bot=? AND chat=? AND message=?", (bot.id, chat, mid))
-                    db.commit()
+                    forget(bot.id, chat, mid)
                     ok += 1
                 else:
                     failed += 1
@@ -63,6 +89,14 @@ async def delete_recent(bot, chat, limit, exclude):
                     break
                 delay = exc.retry_after
                 await asyncio.sleep((delay.total_seconds() if hasattr(delay, "total_seconds") else float(delay)) + 0.1)
+            except BadRequest as exc:
+                # A missing/too-old message cannot be deleted on a later retry.
+                reason = str(exc).lower()
+                if "message to delete not found" in reason or "message can't be deleted" in reason:
+                    forget(bot.id, chat, mid)
+                log.warning("Could not delete %s in %s: %s", mid, chat, exc)
+                failed += 1
+                break
             except TelegramError as exc:
                 log.warning("Could not delete %s in %s: %s", mid, chat, exc)
                 failed += 1
