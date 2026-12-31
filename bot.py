@@ -163,16 +163,18 @@ def esc(s):
     import html
     return html.escape(str(s))
 
+def file_kind_icon(item):
+    return {"video": "🎞", "photo": "🖼", "voice": "🎙", "audio": "🔉"}.get(item.get("kind", "document"), "📁")
+
+
 def file_button_label(item):
-    kind = item.get("kind", "document")
-    icon = {"video": "🎞", "photo": "🖼", "voice": "🎙", "audio": "🔉"}.get(kind, "📁")
-    if kind == "audio":
-        display = item["name"]
-    else:
-        # Telegram captions are optional; use the filename when absent.
-        caption = " ".join((item.get("caption") or item["name"]).split())
-        display = caption[:20] + ("..." if len(caption) > 20 else "")
-    return f"{display} {icon} {item['size'] / MIB:.2f} MB"
+    # Show the complete source caption (or filename when no caption exists).
+    return " ".join((item.get("caption") or item["name"]).split())
+
+
+def file_remove_label(item):
+    suffix = Path(item["name"]).suffix
+    return f"✖️ {item['size'] / MIB:.2f} MB {file_kind_icon(item)}{(' ' + suffix) if suffix else ''}"
 
 def media_kind(msg, media):
     if msg.voice:
@@ -211,7 +213,7 @@ async def show_batch(b):
     expanded = b.get("expanded", False)
     rows += [[("Collapse Contents" if expanded else "Expand Contents", f"contents:{b['token']}")]]
     if expanded:
-        rows += [[("×", f"remove:{b['token']}:{x['mid']}"),
+        rows += [[(file_remove_label(x), f"remove:{b['token']}:{x['mid']}"),
                   (file_button_label(x), f"reference:{b['token']}:{x['mid']}")] for x in b["files"]]
     rows += [[("❌ Cancel", f"stop:{b['token']}")]]
     await edit(b["msg"], f"{color}{len(b['files'])} Files: <b>{total / MIB:.2f} MB</b>\n🟡Remaining: <b>{remaining / MIB:.2f} MB</b>", kb(rows))
