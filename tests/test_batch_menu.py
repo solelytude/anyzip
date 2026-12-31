@@ -22,20 +22,20 @@ class BatchMenuTests(unittest.IsolatedAsyncioTestCase):
             await bot.show_batch(b)
             buttons = edit.await_args.args[2].inline_keyboard
             self.assertEqual(buttons[1][0].text, "Collapse Contents")
-            self.assertEqual([button.text for button in buttons[2]], ["✖️ 400.00 MB 📁", "first"])
+            self.assertEqual([button.text for button in buttons[2]], ["first", "📁     400.00 MB  ✖️"])
             self.assertEqual([button.callback_data for button in buttons[2]],
-                             ["remove:abc:1", "reference:abc:1"])
+                             ["reference:abc:1", "remove:abc:1"])
 
     def test_file_labels(self):
         caption = "An amazing landscape view of the ocean"
         for kind, icon in [("video", "🎞"), ("photo", "🖼"), ("voice", "🎙"), ("document", "📁")]:
             item = {"kind": kind, "name": "example.mp4", "caption": caption, "size": 54 * bot.MIB}
             self.assertEqual(bot.file_button_label(item), caption)
-            self.assertEqual(bot.file_remove_label(item), f"✖️ 54.00 MB {icon} .mp4")
+            self.assertEqual(bot.file_remove_label(item), f"mp4 {icon}     54.00 MB  ✖️")
             item["caption"] = "Hi"
             self.assertEqual(bot.file_button_label(item), "Hi")
             item["caption"] = ""
             self.assertEqual(bot.file_button_label(item), "example.mp4")
         self.assertEqual(bot.file_button_label({"kind": "audio", "name": "song.mp3", "caption": caption, "size": bot.MIB}), caption)
         self.assertEqual(bot.file_remove_label({"kind": "audio", "name": "song.mp3", "size": bot.MIB}),
-                         "✖️ 1.00 MB 🔉 .mp3")
+                         "mp3 🔉     1.00 MB  ✖️")

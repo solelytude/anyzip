@@ -173,8 +173,9 @@ def file_button_label(item):
 
 
 def file_remove_label(item):
-    suffix = Path(item["name"]).suffix
-    return f"✖️ {item['size'] / MIB:.2f} MB {file_kind_icon(item)}{(' ' + suffix) if suffix else ''}"
+    suffix = Path(item["name"]).suffix.lstrip(".")
+    prefix = f"{suffix} " if suffix else ""
+    return f"{prefix}{file_kind_icon(item)}     {item['size'] / MIB:.2f} MB  ✖️"
 
 def media_kind(msg, media):
     if msg.voice:
@@ -213,8 +214,8 @@ async def show_batch(b):
     expanded = b.get("expanded", False)
     rows += [[("Collapse Contents" if expanded else "Expand Contents", f"contents:{b['token']}")]]
     if expanded:
-        rows += [[(file_remove_label(x), f"remove:{b['token']}:{x['mid']}"),
-                  (file_button_label(x), f"reference:{b['token']}:{x['mid']}")] for x in b["files"]]
+        rows += [[(file_button_label(x), f"reference:{b['token']}:{x['mid']}"),
+                  (file_remove_label(x), f"remove:{b['token']}:{x['mid']}")] for x in b["files"]]
     rows += [[("❌ Cancel", f"stop:{b['token']}")]]
     await edit(b["msg"], f"{color}{len(b['files'])} Files: <b>{total / MIB:.2f} MB</b>\n🟡Remaining: <b>{remaining / MIB:.2f} MB</b>", kb(rows))
 
