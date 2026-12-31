@@ -192,6 +192,17 @@ def media_kind(msg, media):
         return "audio"
     return "document"
 
+async def refresh_batch_menu(b, anchor):
+    # Keep one live batch menu and move it below the newest incoming file.
+    old = b.get("msg")
+    if old is not None:
+        try:
+            await old.delete()
+        except TelegramError as exc:
+            log.info("Could not remove previous batch menu: %s", exc)
+    b["msg"] = await anchor.reply_text("Preparing batch…")
+    await show_batch(b)
+
 async def show_batch(b):
     total = sum(x["size"] for x in b["files"])
     color = "🔴" if total > MAX_INPUT else "🟢"
@@ -312,10 +323,9 @@ async def receive(update, ctx):
         return
     if not b:
         token = uuid.uuid4().hex[:12]
-        menu = await msg.reply_text("Preparing batch…")
-        b = batches[k] = dict(token=token, msg=menu, files=[], stage="collect")
+        b = batches[k] = dict(token=token, msg=None, files=[], stage="collect")
     b["files"].append(item)
-    await show_batch(b)
+    await refresh_batch_menu(b, msg)
 
 async def run_job(k, b, bot):
     work = None
