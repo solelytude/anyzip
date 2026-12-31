@@ -4,6 +4,7 @@ import os
 import shutil
 import time
 import zipfile
+import rarfile
 from pathlib import Path
 from storage import safe_name, unique_name, MIB
 
@@ -69,7 +70,37 @@ def parse_listing(text):
         raise ExtractError("Duplicate archive member paths are not supported")
     return records
 
+def is_rar(path):
+    with open(path, "rb") as f:
+        return f.read(8).startswith(b"Rar!\x1a\x07")
+
+def rar_listing(path, password):
+    try:
+        with rarfile.RarFile(path) as archive:
+            if password:
+                archive.setpassword(password)
+            infos = archive.infolist()
+            if archive.needs_password() and not infos and not password:
+                raise PasswordRequired("Password required for archive headers")
+            items = []
+            for info in infos:
+                if info.isdir():
+                    continue
+                if not valid_member(info.filename) or info.is_symlink():
+                    raise ExtractError("Unsafe RAR member")
+                items.append(dict(name=info.filename, size=info.file_size,
+                                  encrypted=info.needs_password()))
+            if len(items) > 5000 or len({x["name"] for x in items}) != len(items):
+                raise ExtractError("Too many or duplicate archive members")
+            return items
+    except (rarfile.PasswordRequired, rarfile.RarWrongPassword) as exc:
+        raise PasswordRequired("Password required or incorrect") from exc
+    except rarfile.Error as exc:
+        raise ExtractError("Cannot read RAR archive: " + str(exc)) from exc
+
 async def list_archive(path, password=None):
+    if is_rar(path):
+        return await asyncio.to_thread(rar_listing, path, password)
     # ZIP central directory can be read without decompressing members.
     if zipfile.is_zipfile(path):
         try:
@@ -107,6 +138,9 @@ async def extract_member(path, item, output, password=None):
     # 7-Zip supports AES ZIP, 7z and RAR; stdout avoids path traversal and links.
     args = [executable(), "x", "-so", "-y", "-spd", "-r-", "-p" + (password or "__anyzip_no_password__"),
             "--", str(path), item["name"]]
+    if is_rar(path):
+        args = ["unrar", "p", "-inul", "-idq", "-p" + password if password else "-p-",
+                "--", str(path), item["name"]]
     proc = await asyncio.create_subprocess_exec(*args, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     err = asyncio.create_task(proc.stderr.read(65536))
